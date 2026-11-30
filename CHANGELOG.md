@@ -9,6 +9,36 @@ minor line, patch releases preserve source compatibility for published Go APIs,
 and necessary breaking changes move to the next minor release with migration
 notes.
 
+## [v0.3.1] - 2026-12-01
+
+This patch release bundles stable `lance-c v0.2.1` (peeled tag commit
+`ed4c5bfebe92dfaf34152ee92e811722960a62c6`), built with Lance `15.0.0` from
+crates.io. The five companions use `go.lance.org/liblance/<target>@v0.3.1`
+for Linux amd64 and arm64, macOS arm64, and Windows amd64 and arm64. The
+canonical C header SHA-256 is
+`652d14311b97bfee28adb910a544551ef315d875c8dcaf0ef3c709d26ef728ac`.
+[Companion identities](scripts/go-module-origin/v0.3.1.identity.json) · [Release notes](https://github.com/lance-format/lance-go/releases/tag/v0.3.1)
+
+### Upgrading from v0.3.0
+
+The Go API, module path and Go 1.26.0 minimum carry forward. Updating the root
+module selects the new bundles. If you pin the companion modules directly,
+update all five to `v0.3.1`. The default bundle works with `CGO_ENABLED=0`
+once the modules are cached. Set `LANCE_LIB_PATH` to select a deployed library.
+
+### MemWAL restore when upgrading from a preview
+
+Go `v0.3.1-preview.3` first documented that `Dataset.Restore` returns
+`ErrNotSupported` when either the current or target version has a MemWAL.
+That guarantee carried through preview.5. Stable Go `v0.3.0` predates it.
+[PR #153](https://github.com/lance-format/lance-go/pull/153) · [Commit `6dc8a09`](https://github.com/lance-format/lance-go/commit/6dc8a09fa99eae854b9f4d22c6e4343f22f267a1)
+
+This stable release drops the preview-era guarantee because Lance 15.0.0 can
+proceed with the restore. Avoid calling `Dataset.Restore` if either version
+has a MemWAL until the SDK adopts a stable Lance release that rejects such
+restores. Restore cannot roll back MemWAL shard state.
+[Lance's `refuse_mem_wal_restore`](https://github.com/lance-format/lance/blob/0ea718506941b3e4c8dd0aee279a8ea1b7c7b076/rust/lance-table/src/transaction/manifest_build.rs#L255-L290)
+
 ## [v0.3.1-preview.5] - 2026-11-28
 
 This preview bundles `lance-c v0.2.1-beta.8` (tag peeled to

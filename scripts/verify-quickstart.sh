@@ -12,7 +12,7 @@
 #   public proxy.
 # - published module: leave LANCE_GO_QUICKSTART_SOURCE_DIR unset.
 #   LANCE_GO_QUICKSTART_VERSION defaults to the root release being verified
-#   (currently v0.3.1-preview.5) and must be an exact release tag. Release
+#   (currently v0.3.1) and must be an exact release tag. Release
 #   verification uses tags only; it never resolves a commit SHA or
 #   pseudo-version.
 #
@@ -21,12 +21,12 @@
 set -euo pipefail
 
 ROOT_MODULE=github.com/lance-format/lance-go
-VERSION=${LANCE_GO_QUICKSTART_VERSION:-v0.3.1-preview.5}
+VERSION=${LANCE_GO_QUICKSTART_VERSION:-v0.3.1}
 ARTIFACT_MODULE=go.lance.org/liblance/linux-amd64
-ARTIFACT_VERSION=${LANCE_GO_QUICKSTART_ARTIFACT_VERSION:-v0.3.1-preview.5}
-COMPANION_BYTES=86390822
-LIBRARY_BYTES=340976456
-LIBRARY_SHA256=554f0a13c81257987a4e839163b1e3e676d911e11006df3d7ff8341c0302d42f
+ARTIFACT_VERSION=${LANCE_GO_QUICKSTART_ARTIFACT_VERSION:-v0.3.1}
+COMPANION_BYTES=85839007
+LIBRARY_BYTES=339997464
+LIBRARY_SHA256=0eaac2591249d1ce0570246fb6fccbe7b6c17d4a6935f92c3223dc5954d33b32
 EXPECTED_OUTPUT='Created, reopened and scanned 3 rows: [10 20 30]'
 
 if [[ "$(go env GOOS)/$(go env GOARCH)" != linux/amd64 ]]; then
