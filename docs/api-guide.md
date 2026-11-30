@@ -1305,9 +1305,20 @@ Go values built with `VersionRef`, `BranchRef`, `BranchVersionRef` or `TagRef`.
 `WithVersion(0)`, which opens the latest version. `BranchRef("main")` is
 normalized by native code.
 
-`Restore` copies an older version into a new commit and returns a dataset at
-that commit. It always commits a new version, even when restoring the current
-version, and leaves the receiver unchanged.
+`Restore` returns an independent dataset at a new commit with the contents of
+the target version, even when the target is already the latest version. The
+receiver retains its original snapshot. A committed version is reported as
+success even if the context is canceled while the synchronous native restore
+runs.
+
+The `lance-c v0.2.1-beta.8` library bundled in Go `v0.3.1-preview.5` rejects
+`Restore` when either the current or target version has a MemWAL. The returned
+error satisfies `errors.Is(err, ErrNotSupported)`.
+
+With stable `lance-c v0.2.1` (Lance `15.0.0`), `Restore` can proceed in either
+case. Callers using that library must avoid `Restore` when either version has
+a MemWAL because Restore cannot roll back MemWAL shard state.
+See Lance's [`refuse_mem_wal_restore`](https://github.com/lance-format/lance/blob/0ea718506941b3e4c8dd0aee279a8ea1b7c7b076/rust/lance-table/src/transaction/manifest_build.rs#L255-L290) for the rationale.
 
 Tags and branches are shared catalog state rather than dataset-local snapshots.
 `Tags`, `Tag`, `CreateTag`, `UpdateTag`, `DeleteTag` and `ReplaceTagMetadata`

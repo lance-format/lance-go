@@ -11,8 +11,8 @@ Each language has a small `produce` / `read` / `append` CLI:
 - `python`: writes and reads through pylance 14.0.2 and pyarrow 22.0.0.
 - `java`: writes and reads through `org.lance:lance-core:14.0.2` and Arrow
   18.3.0.
-- `rust`: writes and reads through the lance core checkout at
-  `40f15ed1b71b66950961b175829fdf17a763f108` and Arrow 58.3.0.
+- `rust`: writes and reads through `lance` and `lance-file` 15.0.0 from
+  crates.io and Arrow 59.3.3.
 
 The harness checks literal values, not just same-language round trips. It
 validates the complete Arrow schema, including field and schema metadata,
@@ -41,10 +41,13 @@ external-library mode). The Go fixture loaded the published linux-amd64
 `ac2634c553b450c7787577ffe964fc2b283b8334`: 322099824 bytes, SHA-256
 `e5571d6da16e81a0434f2509ade5262785b63df0b37ff7155537642841dd9378`.
 
-The run used the four SDK pins above. Rust and Java fixture binaries were
-reused after their source identities were checked; Python 3.12.3 used pylance
-14.0.2 and pyarrow 22.0.0 in an isolated environment matching the accepted
-package freeze. The Go fixture was rebuilt from the exact tested SDK source.
+The recorded run used the Lance checkout at
+`40f15ed1b71b66950961b175829fdf17a763f108` and Arrow 58.3.0 for Rust, and
+`org.lance:lance-core:14.0.2` and Arrow 18.3.0 for Java. Rust and Java
+fixture binaries were reused after their source identities were checked.
+Python 3.12.3 used pylance 14.0.2 and pyarrow 22.0.0 in an isolated
+environment matching the accepted package freeze. The Go fixture was
+rebuilt from the exact tested SDK source.
 All four producers, 16 cross-reader cells and six bidirectional append paths
 passed. Independent recount of all 56 cell logs found no missing cells,
 nonzero exits, empty reports or literal-golden mismatches.
@@ -66,15 +69,11 @@ static-inspection host.
 - Python 3.10 or newer.
 - Java 11 or newer and Maven. Pass `--add-opens=java.base/java.nio=ALL-UNNAMED`
   to the JVM as shown below; Arrow requires access to direct buffers on JDK 17.
-- Rust 1.96.1 (the acceptance toolchain), with the lance core git revision above
-  available to Cargo. The committed lockfile requires at least Rust 1.95;
-  the core crate's lower MSRV alone does not satisfy this dependency graph.
-- The native library paired with the tested SDK revision. The recorded pin is
-  `lance-c v0.2.1-beta.3`, commit `a800fd5f28636bfff34778e3ad6663f3cf099a38`,
-  header `6bab6899ce240b93cf47a1c93f7fb4c8bb2b20ba0a82e3c4a0ec04e7bfc915ad`;
-  verify the selected library hash against the generated artifact metadata and
-  the release notes. Historical compatibility results do not
-  establish execution against a different library.
+- Rust 1.95.0 or newer, with access to crates.io to fetch the locked
+  dependencies.
+- The native library paired with the tested Go SDK revision. Verify the
+  selected library hash against the generated companion metadata and release
+  notes. [Native source pin](../ffi/upstream.go)
 
 ### Python
 
@@ -117,9 +116,8 @@ python3 internal/compat/run.py \
 ```
 
 The default commands use `go run`, the system `python3`, the shaded Java jar,
-and `cargo run`; the explicit commands above make the selected tools
-unambiguous. The runner refuses to use an existing run directory, so reruns
-cannot overwrite prior evidence.
+and `cargo run --locked`. The explicit commands above select the tools for
+the run. The runner requires a new run directory to preserve prior evidence.
 
 The 2.2 run is the same command with a different, new run directory and:
 
