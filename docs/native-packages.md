@@ -60,10 +60,11 @@ verifiable is that the payload decompresses to those bytes, that the module
 version resolves through the public proxy and checksum database, and that the
 bytes match the official release archive:
 
-- `fetch-lance-c-release` in the `internal/tools` module acquires the archive
-  for the pinned release, verifies the published per-asset checksum and the
-  canonical header set, and then compares the extracted library with the resolved
-  artifact module that this target's generated selector imports. A legacy
+- `fetch-lance-c-release` in the `internal/tools` module acquires the full SDK
+  selected by the native pin. It verifies the required per-asset checksums
+  before extraction and checks the canonical header set. It then compares the
+  extracted shared library with the resolved artifact module that this target's
+  generated selector imports. A legacy
   archive keeps the single-file `upstreamHeaderSHA256` check; a split archive
   extracts every public `include/lance/*.h` (excluding `lance.hpp`) and verifies
   the sorted manifest against an independent composite identity. The record

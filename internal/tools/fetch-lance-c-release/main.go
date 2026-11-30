@@ -1,16 +1,15 @@
 // Command fetch-lance-c-release acquires the pinned lance-c shared library and
 // header from the official GitHub release for one target.
 //
-// It downloads the archive for the target triple named after the pinned
-// release, verifies it against the checksum published with the release, and
-// extracts the shared library together with every public include/lance/*.h
-// header. The C++ header lance.hpp is not part of the Go header set. Legacy
-// archives that ship only include/lance/lance.h are still accepted, with the
-// single header verified against upstreamHeaderSHA256. A split header set is
-// verified against an independently supplied HEADER-MANIFEST or composite
-// identity, because the umbrella header alone is not a complete identity. The
-// command never builds lance-c from source, and it never substitutes a
-// different release or target.
+// It downloads the full SDK for the pinned release and target. A pin may set
+// upstreamArchiveFormat to "tar.zst" to select a Zstandard archive, which
+// requires matching .sha256 and .sha512 sidecars. An omitted format or "tar.xz"
+// selects the historical XZ archive and requires its .sha256 sidecar.
+// It extracts the shared library, the Windows import library when applicable,
+// and every public include/lance/*.h header. A legacy single header is verified
+// against upstreamHeaderSHA256. A split header set also requires an expected
+// HEADER-MANIFEST or composite identity. The command uses the selected release
+// asset as its only source of native bytes.
 //
 // Usage:
 //
@@ -22,18 +21,20 @@
 // paths for -out, -pin and -root; relative values resolve under internal/tools
 // rather than the caller's directory.
 //
-// Extraction uses in-process xz and tar readers, so acquisition does not depend
-// on the platform tar implementation.
+// Extraction uses in-process XZ, Zstandard and tar readers, so acquisition
+// does not depend on the platform tar implementation.
 //
 // The output directory must not exist. The command writes:
 //
 //	acquisition.txt                 verified provenance for the rest of the lane
-//	lance-c-<tag>-<triple>.tar.xz   the verified published archive
-//	...tar.xz.sha256                the published per-asset checksum
+//	lance-c-<tag>-<triple>.tar.*      the verified published archive
+//	<archive>.sha256                the published SHA-256 checksum
+//	<archive>.sha512                the published SHA-512 checksum for Zstandard
 //	include/lance/*.h               canonical public C headers (LF line endings)
 //	HEADER-MANIFEST                 split header manifest, when applicable
 //	COMPOSITE-SHA256                split header identity, when applicable
 //	lib/<library>                   the published shared library, byte for byte
+//	lib/lance_c.dll.lib             the published import library on Windows
 //
 // Linux and macOS archives ship LF headers; the Windows archive ships the same
 // headers with CRLF line endings. The command writes the canonical LF form and
@@ -59,7 +60,9 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"crypto"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -69,6 +72,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"hash"
 	"io"
 	"io/fs"
 	"net/http"
@@ -83,6 +87,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/lance-format/lance-go/internal/tools/artifactmeta"
 	"github.com/lance-format/lance-go/internal/tools/headeridentity"
 	"github.com/lance-format/lance-go/internal/tools/reporoot"
@@ -93,6 +98,7 @@ func main() {
 	targetFlag := flag.String("target", "", "target to acquire as GOOS/GOARCH: linux/amd64, linux/arm64, darwin/arm64, windows/amd64, or windows/arm64")
 	outFlag := flag.String("out", "", "new output directory; must not exist (absolute path; relative values resolve from the internal/tools module directory)")
 	pinFlag := flag.String("pin", "", "pin file with the upstream provenance constants (absolute path; relative values resolve from the internal/tools module directory; default: <root>/internal/ffi/upstream.go)")
+	candidateAssets := flag.String("candidate-assets", "", "directory containing a downloaded full Zstandard SDK and its sidecars, for validation with an explicit -pin")
 	rootFlag := flag.String("root", "", "repository root that provides go.mod and internal/bundled (absolute path; relative values resolve from the internal/tools module directory; default: discovered from the current directory)")
 	headerIdentityFlag := flag.String("expected-header-identity", "", "expected composite SHA-256 of a split HEADER-MANIFEST; defaults to upstreamHeaderIdentitySHA256 when the pin records one")
 	headerManifestFlag := flag.String("expected-header-manifest", "", "expected split HEADER-MANIFEST file (absolute path; relative values resolve from the internal/tools module directory); its exact text digest is used as the identity")
@@ -114,12 +120,15 @@ func main() {
 		}
 		root = discovered
 	}
+	if *candidateAssets != "" && *pinFlag == "" {
+		fail(errors.New("-candidate-assets requires an explicit -pin"))
+	}
 	pin := *pinFlag
 	if pin == "" {
 		pin = filepath.Join(root, "internal", "ffi", "upstream.go")
 	}
 
-	if err := run(*targetFlag, *outFlag, pin, root, *headerIdentityFlag, *headerManifestFlag); err != nil {
+	if err := run(*targetFlag, *outFlag, pin, root, *headerIdentityFlag, *headerManifestFlag, *candidateAssets); err != nil {
 		fail(err)
 	}
 }
@@ -135,7 +144,15 @@ type pin struct {
 	commit            string
 	headerSHA         string
 	headerIdentitySHA string
+	archiveFormat     archiveFormat
 }
+
+type archiveFormat string
+
+const (
+	tarXZ   archiveFormat = "tar.xz"
+	tarZstd archiveFormat = "tar.zst"
+)
 
 type pinCheck struct {
 	name string
@@ -143,10 +160,13 @@ type pinCheck struct {
 	want string
 }
 
-func run(targetName, outDir, pinFile, root, expectedIdentity, expectedManifestPath string) error {
+func run(targetName, outDir, pinFile, root, expectedIdentity, expectedManifestPath, candidateDir string) error {
 	pinned, err := readPin(pinFile)
 	if err != nil {
 		return err
+	}
+	if candidateDir != "" && pinned.archiveFormat != tarZstd {
+		return errors.New("-candidate-assets requires upstreamArchiveFormat = \"tar.zst\"")
 	}
 	spec, err := resolveTarget(targetName)
 	if err != nil {
@@ -156,15 +176,17 @@ func run(targetName, outDir, pinFile, root, expectedIdentity, expectedManifestPa
 	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(outDir); err == nil {
-		return fmt.Errorf("output already exists: %s; choose a new -out directory", outDir)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("inspect output directory %s: %w", outDir, err)
+	outDir = filepath.Clean(outDir)
+	if err := os.MkdirAll(filepath.Dir(outDir), 0o755); err != nil {
+		return fmt.Errorf("create parent of output directory %s: %w", outDir, err)
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.Mkdir(outDir, 0o755); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("output already exists: %s; choose a new -out directory", outDir)
+		}
 		return fmt.Errorf("create output directory %s: %w", outDir, err)
 	}
-	if err := acquire(pinned, spec, outDir, root, expected); err != nil {
+	if err := acquire(pinned, spec, outDir, root, expected, candidateDir); err != nil {
 		return err
 	}
 
@@ -214,45 +236,43 @@ func loadHeaderExpectation(manifestPath, identity, pinIdentity string) (headerEx
 	return expected, nil
 }
 
-// acquire downloads, verifies, extracts, and records one release archive.
-func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerExpectation) error {
-	assetName := fmt.Sprintf("lance-c-%s-%s.tar.xz", pinned.release, spec.triple)
-	baseURL := strings.TrimSuffix(pinned.repo, "/") + "/releases/download/" + url.PathEscape(pinned.release)
-	assetURL := baseURL + "/" + assetName
-	checksumName := assetName + ".sha256"
-	checksumURL := baseURL + "/" + checksumName
-
-	fmt.Printf("download: %s\n", assetURL)
+// acquire verifies, extracts, and records one release archive.
+func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerExpectation, candidateDir string) error {
+	assetName := fmt.Sprintf("lance-c-%s-%s.%s", pinned.release, spec.triple, pinned.archiveFormat)
+	source := assetSource{
+		releaseURL:   strings.TrimSuffix(pinned.repo, "/") + "/releases/download/" + url.PathEscape(pinned.release),
+		candidateDir: candidateDir,
+	}
 	archivePath := filepath.Join(outDir, assetName)
-	archiveSHA, archiveSize, err := download(assetURL, archivePath)
-	if err != nil {
-		return fmt.Errorf("download %s: %w; lance-c %s must publish the %s archive %s, and this command will not fall back to a source build",
-			assetURL, err, pinned.release, spec.name, assetName)
-	}
+	requireSHA512 := pinned.archiveFormat == tarZstd
 
-	fmt.Printf("download: %s\n", checksumURL)
-	checksumPath := filepath.Join(outDir, checksumName)
-	if err := downloadToFile(checksumURL, checksumPath); err != nil {
-		return fmt.Errorf("download published checksum %s: %w; the release must publish %s next to the archive",
-			checksumURL, err, checksumName)
-	}
-	checksumData, err := os.ReadFile(checksumPath)
+	transferStarted := time.Now()
+	fmt.Printf("read archive: %s\n", source.location(assetName))
+	downloaded, err := source.fetch(assetName, archivePath, requireSHA512)
 	if err != nil {
-		return fmt.Errorf("read published checksum %s: %w", checksumPath, err)
+		if candidateDir != "" {
+			return fmt.Errorf("read candidate archive %s: %w", source.location(assetName), err)
+		}
+		return fmt.Errorf("download %s: %w; lance-c %s must publish the %s archive %s, and this command will not fall back to a source build",
+			source.location(assetName), err, pinned.release, spec.name, assetName)
 	}
-	publishedSHA, err := parsePublishedSHA256(checksumData, assetName)
-	if err != nil {
-		return fmt.Errorf("published checksum %s: %w", checksumPath, err)
-	}
-	if err := verifyArchiveChecksum(archiveSHA, publishedSHA, checksumName); err != nil {
+	fmt.Printf("archive transfer and hashing: %s (%d bytes)\n", time.Since(transferStarted), downloaded.size)
+
+	if err := archiveSHA256.verifySidecar(source, assetName, archivePath, downloaded.sha256); err != nil {
 		return err
 	}
+	if requireSHA512 {
+		if err := archiveSHA512.verifySidecar(source, assetName, archivePath, downloaded.sha512); err != nil {
+			return err
+		}
+	}
 
+	extractStarted := time.Now()
 	expectedMembers := []string{headeridentity.Umbrella, spec.libraryMember}
 	if spec.importLibraryMember != "" {
 		expectedMembers = append(expectedMembers, spec.importLibraryMember)
 	}
-	fmt.Printf("extract: %s (public C headers and shared library only)\n", assetName)
+	fmt.Printf("extract: %s (public C headers and native libraries)\n", assetName)
 	if _, err := extractMembers(archivePath, outDir, expectedMembers); err != nil {
 		return fmt.Errorf("extract from %s: %w", assetName, err)
 	}
@@ -302,13 +322,13 @@ func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerEx
 		"upstream_header_sha256=" + pinned.headerSHA,
 		"archive=" + archivePath,
 		"archive_name=" + assetName,
-		"archive_url=" + assetURL,
-		"archive_size=" + strconv.FormatInt(archiveSize, 10),
-		"archive_sha256=" + archiveSHA,
-		"published_checksum=" + checksumPath,
-		"published_checksum_name=" + checksumName,
-		"published_checksum_url=" + checksumURL,
-		"published_sha256=" + publishedSHA,
+		"archive_url=" + source.location(assetName),
+		"archive_size=" + strconv.FormatInt(downloaded.size, 10),
+		"archive_sha256=" + downloaded.sha256,
+		"published_checksum=" + archivePath + archiveSHA256.suffix,
+		"published_checksum_name=" + assetName + archiveSHA256.suffix,
+		"published_checksum_url=" + source.location(assetName+archiveSHA256.suffix),
+		"published_sha256=" + downloaded.sha256,
 		"header=" + headerPath,
 		"header_sha256=" + headerSHA,
 		"header_archive_sha256=" + headerArchiveSHA,
@@ -323,6 +343,18 @@ func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerEx
 		"independent_identity_source=" + independent.source,
 		"independent_identity_module=" + independent.module,
 		"independent_identity_status=" + independent.status,
+	}
+	if candidateDir != "" {
+		record = append(record, "archive_source=local-candidate")
+	}
+	if requireSHA512 {
+		record = append(record,
+			"archive_sha512="+downloaded.sha512,
+			"published_checksum_sha512="+archivePath+archiveSHA512.suffix,
+			"published_checksum_sha512_name="+assetName+archiveSHA512.suffix,
+			"published_checksum_sha512_url="+source.location(assetName+archiveSHA512.suffix),
+			"published_sha512="+downloaded.sha512,
+		)
 	}
 	if independent.status == "verified" {
 		record = append(record,
@@ -355,6 +387,7 @@ func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerEx
 	if err := os.WriteFile(filepath.Join(outDir, recordName), []byte(strings.Join(record, "\n")+"\n"), 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", recordName, err)
 	}
+	fmt.Printf("extraction and payload verification: %s\n", time.Since(extractStarted))
 	return nil
 }
 
@@ -366,8 +399,6 @@ func readRecord(path string) (string, error) {
 	return string(data), nil
 }
 
-// readPin reads the provenance constants from internal/ffi/upstream.go.
-// upstreamHeaderIdentitySHA256 is optional and is used for a split header set.
 // acquiredHeaderSet is the verified public C header set extracted from one
 // release archive. split distinguishes a multi-header layout from a legacy
 // archive that ships only include/lance/lance.h.
@@ -442,7 +473,9 @@ func verifyAcquiredHeaders(outDir string, pinned pin, expected headerExpectation
 	for _, file := range raw {
 		path := filepath.Join(dir, filepath.Base(file.Path))
 		var canonicalSHA, archiveSHA, lineEndings string
-		if want, ok := expectedHashes[file.Path]; ok {
+		if file.Path == headeridentity.Umbrella {
+			canonicalSHA, archiveSHA, lineEndings, err = canonicalHeader(path, pinned.headerSHA)
+		} else if want, ok := expectedHashes[file.Path]; ok {
 			canonicalSHA, archiveSHA, lineEndings, err = canonicalHeaderAgainst(path, want,
 				"expected "+headeridentity.ManifestName, "the release does not contain the expected header")
 		} else {
@@ -483,6 +516,7 @@ func verifyAcquiredHeaders(outDir string, pinned pin, expected headerExpectation
 	return result, nil
 }
 
+// readPin reads the provenance and archive format constants from the native pin.
 func readPin(path string) (pin, error) {
 	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
 	if err != nil {
@@ -500,11 +534,14 @@ func readPin(path string) (pin, error) {
 				continue
 			}
 			for i, name := range spec.Names {
-				if i >= len(spec.Values) {
-					continue
+				var literal *ast.BasicLit
+				if i < len(spec.Values) {
+					literal, _ = spec.Values[i].(*ast.BasicLit)
 				}
-				literal, ok := spec.Values[i].(*ast.BasicLit)
-				if !ok || literal.Kind != token.STRING {
+				if literal == nil || literal.Kind != token.STRING {
+					if name.Name == "upstreamArchiveFormat" {
+						return pin{}, fmt.Errorf("pin %s must declare upstreamArchiveFormat as a string literal", path)
+					}
 					continue
 				}
 				value, err := strconv.Unquote(literal.Value)
@@ -519,12 +556,20 @@ func readPin(path string) (pin, error) {
 		}
 	}
 
+	format := tarXZ
+	if value, ok := values["upstreamArchiveFormat"]; ok {
+		format = archiveFormat(value)
+		if format != tarXZ && format != tarZstd {
+			return pin{}, fmt.Errorf("pin %s has upstreamArchiveFormat = %q, want %q or %q", path, value, tarXZ, tarZstd)
+		}
+	}
 	pinned := pin{
 		repo:              values["upstreamRepo"],
 		release:           values["upstreamRelease"],
 		commit:            values["upstreamCommit"],
 		headerSHA:         values["upstreamHeaderSHA256"],
 		headerIdentitySHA: values["upstreamHeaderIdentitySHA256"],
+		archiveFormat:     format,
 	}
 	checks := []pinCheck{
 		{"upstreamRepo", func(v string) bool {
@@ -618,9 +663,64 @@ func resolveTarget(name string) (targetSpec, error) {
 	return targetSpec{}, fmt.Errorf("unsupported -target %q; supported targets: %s", name, strings.Join(supported, ", "))
 }
 
-// parsePublishedSHA256 accepts the single-line per-asset checksum that lance-c
-// publishes, in either text ("hash  name") or binary ("hash *name") form.
-func parsePublishedSHA256(data []byte, assetName string) (string, error) {
+type assetSource struct {
+	releaseURL   string
+	candidateDir string
+}
+
+func (source assetSource) location(name string) string {
+	if source.candidateDir != "" {
+		return filepath.Join(source.candidateDir, name)
+	}
+	return source.releaseURL + "/" + name
+}
+
+func (source assetSource) fetch(name, destination string, requireSHA512 bool) (downloadedFile, error) {
+	location := source.location(name)
+	if source.candidateDir == "" {
+		return download(location, destination, requireSHA512)
+	}
+	file, err := os.Open(location)
+	if err != nil {
+		return downloadedFile{}, err
+	}
+	defer file.Close()
+	return writeDownload(file, destination, requireSHA512)
+}
+
+type checksumSpec struct {
+	algorithm crypto.Hash
+	suffix    string
+}
+
+var (
+	archiveSHA256 = checksumSpec{algorithm: crypto.SHA256, suffix: ".sha256"}
+	archiveSHA512 = checksumSpec{algorithm: crypto.SHA512, suffix: ".sha512"}
+)
+
+func (checksum checksumSpec) verifySidecar(source assetSource, assetName, archivePath, observed string) error {
+	checksumName := assetName + checksum.suffix
+	checksumLocation := source.location(checksumName)
+	checksumPath := archivePath + checksum.suffix
+	fmt.Printf("read checksum: %s\n", checksumLocation)
+	if _, err := source.fetch(checksumName, checksumPath, false); err != nil {
+		return fmt.Errorf("read checksum %s: %w; the SDK must provide %s next to the archive",
+			checksumLocation, err, checksumName)
+	}
+	data, err := os.ReadFile(checksumPath)
+	if err != nil {
+		return fmt.Errorf("read published checksum %s: %w", checksumPath, err)
+	}
+	published, err := parsePublishedChecksum(data, assetName, checksum.algorithm)
+	if err != nil {
+		return fmt.Errorf("published checksum %s: %w", checksumPath, err)
+	}
+	return verifyArchiveChecksum(observed, published, checksumName, checksum.algorithm)
+}
+
+// parsePublishedChecksum accepts the single-line per-asset checksum that
+// lance-c publishes, in either text ("hash  name") or binary ("hash *name") form.
+func parsePublishedChecksum(data []byte, assetName string, algorithm crypto.Hash) (string, error) {
 	content := strings.TrimSpace(strings.ReplaceAll(string(data), "\r\n", "\n"))
 	if content == "" {
 		return "", errors.New("checksum file is empty")
@@ -631,11 +731,11 @@ func parsePublishedSHA256(data []byte, assetName string) (string, error) {
 	}
 	fields := strings.Fields(lines[0])
 	if len(fields) != 2 {
-		return "", fmt.Errorf("malformed checksum line %q; want \"<sha256>  <asset>\"", lines[0])
+		return "", fmt.Errorf("malformed checksum line %q; want a %s digest and the asset name", lines[0], algorithm)
 	}
 	digest := fields[0]
-	if !sha256Pattern.MatchString(digest) {
-		return "", fmt.Errorf("checksum %q is not a lowercase SHA-256", digest)
+	if decoded, err := hex.DecodeString(digest); err != nil || len(decoded) != algorithm.Size() || strings.ToLower(digest) != digest {
+		return "", fmt.Errorf("checksum %q is not a lowercase %s", digest, algorithm)
 	}
 	name := strings.TrimPrefix(fields[1], "*")
 	if name != assetName {
@@ -658,14 +758,20 @@ func (e statusError) Error() string {
 	return "HTTP " + e.status
 }
 
-// download fetches url and returns the SHA-256 and size of the bytes written.
-func download(source, destination string) (string, int64, error) {
+type downloadedFile struct {
+	size   int64
+	sha256 string
+	sha512 string
+}
+
+// download computes the required digests while writing the response to disk.
+func download(source, destination string, requireSHA512 bool) (downloadedFile, error) {
 	client := &http.Client{Timeout: downloadTimeout}
 	var lastErr error
 	for attempt := 1; attempt <= downloadAttempts; attempt++ {
-		digest, size, err := downloadOnce(client, source, destination)
+		downloaded, err := downloadOnce(client, source, destination, requireSHA512)
 		if err == nil {
-			return digest, size, nil
+			return downloaded, nil
 		}
 		lastErr = err
 		if attempt < downloadAttempts && retryable(err) {
@@ -675,49 +781,57 @@ func download(source, destination string) (string, int64, error) {
 		}
 		break
 	}
-	return "", 0, lastErr
+	return downloadedFile{}, lastErr
 }
 
-func downloadToFile(source, destination string) error {
-	_, _, err := download(source, destination)
-	return err
-}
-
-func downloadOnce(client *http.Client, source, destination string) (string, int64, error) {
+func downloadOnce(client *http.Client, source, destination string, requireSHA512 bool) (downloadedFile, error) {
 	request, err := http.NewRequest(http.MethodGet, source, nil)
 	if err != nil {
-		return "", 0, err
+		return downloadedFile{}, err
 	}
 	request.Header.Set("User-Agent", "lance-go-fetch-lance-c-release")
 	response, err := client.Do(request)
 	if err != nil {
-		return "", 0, err
+		return downloadedFile{}, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return "", 0, statusError{code: response.StatusCode, status: response.Status}
+		return downloadedFile{}, statusError{code: response.StatusCode, status: response.Status}
 	}
+	return writeDownload(response.Body, destination, requireSHA512)
+}
 
+func writeDownload(source io.Reader, destination string, requireSHA512 bool) (downloadedFile, error) {
 	file, err := os.Create(destination)
 	if err != nil {
-		return "", 0, err
+		return downloadedFile{}, err
 	}
-	digest := sha256.New()
-	size, copyErr := io.Copy(io.MultiWriter(file, digest), response.Body)
+	sha256Digest := sha256.New()
+	writers := []io.Writer{file, sha256Digest}
+	var sha512Digest hash.Hash
+	if requireSHA512 {
+		sha512Digest = sha512.New()
+		writers = append(writers, sha512Digest)
+	}
+	size, copyErr := io.Copy(io.MultiWriter(writers...), source)
 	closeErr := file.Close()
 	if copyErr != nil {
 		os.Remove(destination)
-		return "", 0, copyErr
+		return downloadedFile{}, copyErr
 	}
 	if closeErr != nil {
 		os.Remove(destination)
-		return "", 0, closeErr
+		return downloadedFile{}, closeErr
 	}
 	if size == 0 {
 		os.Remove(destination)
-		return "", 0, errors.New("downloaded file is empty")
+		return downloadedFile{}, errors.New("downloaded file is empty")
 	}
-	return hex.EncodeToString(digest.Sum(nil)), size, nil
+	result := downloadedFile{size: size, sha256: hex.EncodeToString(sha256Digest.Sum(nil))}
+	if sha512Digest != nil {
+		result.sha512 = hex.EncodeToString(sha512Digest.Sum(nil))
+	}
+	return result, nil
 }
 
 func retryable(err error) bool {
@@ -941,10 +1055,10 @@ func classifyPE(head []byte) (string, string, error) {
 // next to it. It cannot detect a release whose archive and checksum were
 // replaced together; verifyIndependentIdentity adds the adopted module identity
 // for that case.
-func verifyArchiveChecksum(observed, published, checksumName string) error {
+func verifyArchiveChecksum(observed, published, checksumName string, algorithm crypto.Hash) error {
 	if observed != published {
-		return fmt.Errorf("archive sha256 is %s, published %s says %s; the download is corrupt or the published asset changed",
-			observed, checksumName, published)
+		return fmt.Errorf("archive %s is %s, published %s says %s; the download is corrupt or the published asset changed",
+			algorithm, observed, checksumName, published)
 	}
 	return nil
 }
@@ -1173,11 +1287,24 @@ func extractMembers(archivePath, outDir string, members []string) ([]string, err
 		return nil, err
 	}
 	defer archive.Close()
-	xzReader, err := xz.NewReader(archive)
-	if err != nil {
-		return nil, fmt.Errorf("open xz stream: %w", err)
+	var stream io.Reader
+	switch {
+	case strings.HasSuffix(archivePath, "."+string(tarXZ)):
+		stream, err = xz.NewReader(archive)
+		if err != nil {
+			return nil, fmt.Errorf("open xz stream: %w", err)
+		}
+	case strings.HasSuffix(archivePath, "."+string(tarZstd)):
+		decoder, err := zstd.NewReader(archive)
+		if err != nil {
+			return nil, fmt.Errorf("open zstd stream: %w", err)
+		}
+		defer decoder.Close()
+		stream = decoder
+	default:
+		return nil, fmt.Errorf("unsupported archive extension: %s", archivePath)
 	}
-	reader := tar.NewReader(xzReader)
+	reader := tar.NewReader(stream)
 	extracted := make(map[string]bool, len(members))
 	var seen []string
 	for {
@@ -1212,7 +1339,11 @@ func extractMembers(archivePath, outDir string, members []string) ([]string, err
 		if header.Size <= 0 {
 			return seen, fmt.Errorf("archive member %s is empty", clean)
 		}
-		destination := filepath.Join(outDir, filepath.FromSlash(clean))
+		relative, err := filepath.Localize(clean)
+		if err != nil {
+			return seen, fmt.Errorf("invalid local path for archive member %q: %w", clean, err)
+		}
+		destination := filepath.Join(outDir, relative)
 		if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
 			return seen, fmt.Errorf("extract %s: %w", clean, err)
 		}
@@ -1229,6 +1360,10 @@ func extractMembers(archivePath, outDir string, members []string) ([]string, err
 			return seen, fmt.Errorf("extract %s: %w", clean, closeErr)
 		}
 		extracted[clean] = true
+	}
+	// Tar can reach its end marker before the compression stream checks its trailer.
+	if _, err := io.Copy(io.Discard, stream); err != nil {
+		return seen, fmt.Errorf("finish compressed tar stream: %w", err)
 	}
 	for _, member := range canonicalMembers {
 		if !extracted[member] {

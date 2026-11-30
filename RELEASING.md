@@ -218,8 +218,24 @@ The `go -C internal/tools` commands in this section run the tool from the
 `LANCE_C_HEADER`; a relative value resolves under `internal/tools`, not the
 repository root.
 
-When the pin is a published `lance-c` release, acquire the exact published
-bytes instead of rebuilding:
+When the pin is a published `lance-c` release, acquire the full SDK selected
+by `upstreamRelease` and the optional `upstreamArchiveFormat` string literal in
+`internal/ffi/upstream.go`. Historical pins, including C v0.2.1, use
+`lance-c-<tag>-<triple>.tar.xz` when the format is omitted or set to `"tar.xz"`.
+When adopting a release that publishes `lance-c-<tag>-<triple>.tar.zst`, set
+`upstreamArchiveFormat = "tar.zst"` in the same pin update. Verify that the
+release publishes the selected asset and its required sidecars for every target.
+Both formats require `<archive>.sha256`. Zstandard also requires
+`<archive>.sha512`. Each checksum file names the exact archive basename.
+
+To check an uploaded SDK before switching the pin, dispatch `Unix native` or
+`Windows native` with `candidate_run` set to the `lance-format/lance-c` branch
+`Release` run ID and `candidate_artifact_sha256` set to the lowercase SHA-256 of
+the target's Actions artifact ZIP. Each dispatch selects its amd64 runner and
+compares the candidate's native payload with the pinned public SDK. The evidence
+includes both acquisitions, the artifact transfer and verification times, and
+the Windows native consumer result when applicable. Candidate dispatches stop
+before companion module generation.
 
 ```sh
 : "${TARGET:?target as GOOS/GOARCH, for example linux/amd64}"
@@ -230,9 +246,11 @@ NATIVE_HEADER="$RELEASE_OUT/include/lance/lance.h"
 NATIVE_ABI_HEADER="$(./scripts/abi-checker-input.sh "$RELEASE_OUT/acquisition.txt")"
 ```
 
-The tool verifies the published per-asset checksum, the pinned header identity,
-and the target machine. A legacy archive ships only `include/lance/lance.h` and
-is checked against `upstreamHeaderSHA256`. For a split archive, the tool extracts
+The tool checks the required per-asset digests before decoding. It extracts the
+shared library, the Windows import library where applicable, and the pinned C
+headers. It verifies the header identity and the target machine. A legacy
+archive ships only `include/lance/lance.h` and is checked against
+`upstreamHeaderSHA256`. For a split archive, the tool extracts
 every public `include/lance/*.h` (excluding `lance.hpp`) and requires an
 independent composite identity through `-expected-header-identity`,
 `-expected-header-manifest`, or the optional `upstreamHeaderIdentitySHA256` pin

@@ -14,6 +14,13 @@ name: Unix native
 
 on:
   workflow_dispatch:
+    inputs:
+      candidate_run:
+        description: lance-c branch Release run ID for the amd64 target
+        type: string
+      candidate_artifact_sha256:
+        description: SHA-256 of the exact GitHub Actions artifact ZIP
+        type: string
   push:
     branches:
       - main
@@ -51,6 +58,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -67,24 +75,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - slug: linux-amd64
-            runner: ubuntu-24.04
-            goos: linux
-            goarch: amd64
-            uname: x86_64
-          - slug: linux-arm64
-            runner: ubuntu-24.04-arm
-            goos: linux
-            goarch: arm64
-            uname: aarch64
-          - slug: darwin-arm64
-            runner: macos-15
-            goos: darwin
-            goarch: arm64
-            uname: arm64
+        include: >-
+          ${{ fromJSON((inputs.candidate_run || inputs.candidate_artifact_sha256) &&
+            '[{"slug":"linux-amd64","runner":"ubuntu-24.04","goos":"linux","goarch":"amd64","uname":"x86_64"}]' ||
+            '[
+              {"slug":"linux-amd64","runner":"ubuntu-24.04","goos":"linux","goarch":"amd64","uname":"x86_64"},
+              {"slug":"linux-arm64","runner":"ubuntu-24.04-arm","goos":"linux","goarch":"arm64","uname":"aarch64"},
+              {"slug":"darwin-arm64","runner":"macos-15","goos":"darwin","goarch":"arm64","uname":"arm64"}
+            ]') }}
     env:
       CGO_ENABLED: "0"
+      LANCE_C_CANDIDATE_RUN: ${{ inputs.candidate_run }}
+      LANCE_C_CANDIDATE_SHA256: ${{ inputs.candidate_artifact_sha256 }}
       TARGET: ${{ matrix.goos }}/${{ matrix.goarch }}
       TARGET_GOOS: ${{ matrix.goos }}
       TARGET_GOARCH: ${{ matrix.goarch }}
@@ -97,6 +99,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          go-version: ${{ (inputs.candidate_run || inputs.candidate_artifact_sha256) && '1.26.11' || '' }}
           go-version-file: go.mod
           cache-dependency-path: |
             go.sum
@@ -139,14 +142,24 @@ jobs:
           fi
           echo "native target $TARGET on $actual_uname"
 
+      - name: Verify and time the lance-c candidate SDK
+        if: ${{ inputs.candidate_run || inputs.candidate_artifact_sha256 }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -u scripts/verify-lance-c-candidate.py --target "$TARGET" \
+            --out "$RUNNER_TEMP/lance-c-release" --evidence "$RUNNER_TEMP/evidence"
+
       - name: Acquire pinned lance-c release
         id: native
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/lance-c-release"
-          go -C internal/tools run ./fetch-lance-c-release \
-            -target "$TARGET" \
-            -out "$out" | tee "$RUNNER_TEMP/evidence/acquisition.txt"
+          if [[ -z $LANCE_C_CANDIDATE_RUN && -z $LANCE_C_CANDIDATE_SHA256 ]]; then
+            go -C internal/tools run ./fetch-lance-c-release \
+              -target "$TARGET" \
+              -out "$out" | tee "$RUNNER_TEMP/evidence/acquisition.txt"
+          fi
           record="$out/acquisition.txt"
           library="$(sed -n 's/^library=//p' "$record")"
           header="$(sed -n 's/^header=//p' "$record")"
@@ -263,6 +276,7 @@ jobs:
           fi
 
       - name: Select published production library
+        if: ${{ !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
         env:
           LANCE_LIBRARY: ${{ steps.native.outputs.library }}
           LANCE_HEADER: ${{ steps.native.outputs.header }}
@@ -296,6 +310,7 @@ jobs:
           } | tee "$RUNNER_TEMP/evidence/production-library.txt"
 
       - name: Round-trip the published production library
+        if: ${{ !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
         env:
           CGO_ENABLED: "0"
           LANCE_LIB_PATH: ${{ steps.native.outputs.library }}
@@ -310,6 +325,7 @@ jobs:
           grep -Fqx 'Created, reopened and scanned 3 rows: [10 20 30]' "$log"
 
       - name: Stage production-path candidate artifact module
+        if: ${{ !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
         env:
           LANCE_LIBRARY: ${{ steps.native.outputs.library }}
           LANCE_HEADER: ${{ steps.native.outputs.header }}
@@ -375,6 +391,7 @@ jobs:
           } | tee "$RUNNER_TEMP/evidence/candidate-staging.txt"
 
       - name: Upload production candidate artifact module
+        if: ${{ !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unix-native-candidate-${{ matrix.slug }}
