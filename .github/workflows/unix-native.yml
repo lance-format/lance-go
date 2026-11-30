@@ -1,15 +1,9 @@
 # Native test matrix for the targets lance-c publishes for current releases.
 # Intel macOS is retired; historical tags keep their evidence.
 #
-# Each job acquires the exact library and header from the official lance-c
-# release archive pinned in internal/ffi/upstream.go, verifies the published
-# per-asset checksum and the pinned header hash, tests the Go bindings against
-# those published bytes, and stages a candidate artifact module from the same
-# unmodified library. It does not build lance-c from source and does not fall
-# back to a source build; a missing or mismatched asset fails the job. The job
-# does not publish or accept the candidate, activate a selector, or create a
-# release. See docs/native-packages.md for the publication gates that remain
-# outside CI.
+# The native jobs test the pinned C SDK and the Go bundle on their own runners.
+# CI can supply staged archives and companion bytes for the release PR.
+# A manual candidate run validates a downloaded C SDK on Linux amd64.
 name: Unix native
 
 on:
@@ -21,51 +15,29 @@ on:
       candidate_artifact_sha256:
         description: SHA-256 of the exact GitHub Actions artifact ZIP
         type: string
-  push:
-    branches:
-      - main
-    paths:
-      - "**/*.go"
-      - go.mod
-      - go.sum
-      - scripts/abi-checker-input.sh
-      - scripts/check-native-library.sh
-      - scripts/sync-lance-c.sh
-      - internal/tools/check-abi-symbols/**
-      - internal/tools/sync-lance-c-gen/**
-      - internal/tools/artifactgen/**
-      - internal/tools/verify-lance-c-artifact/**
-      - internal/tools/fetch-lance-c-release/**
-      - internal/tools/go.mod
-      - internal/tools/go.sum
-      - .github/workflows/unix-native.yml
-  pull_request:
-    paths:
-      - "**/*.go"
-      - go.mod
-      - go.sum
-      - scripts/abi-checker-input.sh
-      - scripts/check-native-library.sh
-      - scripts/sync-lance-c.sh
-      - internal/tools/check-abi-symbols/**
-      - internal/tools/sync-lance-c-gen/**
-      - internal/tools/artifactgen/**
-      - internal/tools/verify-lance-c-artifact/**
-      - internal/tools/fetch-lance-c-release/**
-      - internal/tools/go.mod
-      - internal/tools/go.sum
-      - .github/workflows/unix-native.yml
+  workflow_call:
+    inputs:
+      origin-artifact:
+        description: Staged module origin for the release PR
+        type: string
+      release-tag:
+        description: Release whose native archive must match its Go companion
+        type: string
+      sdk-ci:
+        description: SDK CI runs the supplied Linux amd64 native and race jobs
+        type: boolean
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: unix-native-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   GOTOOLCHAIN: local
+  GOWORK: 'off'
 
 jobs:
   native:
@@ -96,11 +68,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ inputs.origin-artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ (inputs.candidate_run || inputs.candidate_artifact_sha256) && '1.26.11' || '' }}
           go-version-file: go.mod
+          cache: ${{ inputs.origin-artifact == '' }}
           cache-dependency-path: |
             go.sum
             internal/tools/go.sum
@@ -150,8 +128,19 @@ jobs:
           python3 -u scripts/verify-lance-c-candidate.py --target "$TARGET" \
             --out "$RUNNER_TEMP/lance-c-release" --evidence "$RUNNER_TEMP/evidence"
 
+      - name: Reuse the acquired C archive when releasing
+        if: ${{ inputs.origin-artifact != '' && (!inputs.sdk-ci || matrix.slug != 'linux-amd64') }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: c-archive-${{ matrix.slug }}
+          path: ${{ runner.temp }}/release-native
+
       - name: Acquire pinned lance-c release
+        if: ${{ !inputs.sdk-ci || matrix.slug != 'linux-amd64' }}
         id: native
+        env:
+          LANCE_C_REQUIRE_COMPANION: ${{ inputs.release-tag != '' }}
+          LANCE_C_ARCHIVE_DIR: ${{ inputs.origin-artifact != '' && format('{0}/release-native', runner.temp) || '' }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/lance-c-release"
@@ -179,6 +168,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Validate native library identity and dependencies
+        if: ${{ !inputs.sdk-ci || matrix.slug != 'linux-amd64' }}
         env:
           LANCE_LIBRARY: ${{ steps.native.outputs.library }}
           LANCE_HEADER: ${{ steps.native.outputs.header }}
@@ -190,6 +180,7 @@ jobs:
             --target "$TARGET" | tee "$RUNNER_TEMP/evidence/native-library.txt"
 
       - name: Check ABI against published header
+        if: ${{ !inputs.sdk-ci || matrix.slug != 'linux-amd64' }}
         env:
           LANCE_C_HEADER: ${{ steps.native.outputs.abi_header }}
         run: |
@@ -197,6 +188,7 @@ jobs:
           go -C internal/tools run ./check-abi-symbols 2>&1 | tee "$RUNNER_TEMP/evidence/abi-check.txt"
 
       - name: Test default build against installed library
+        if: ${{ inputs.candidate_run || inputs.candidate_artifact_sha256 }}
         env:
           LANCE_LIB_PATH: ${{ steps.native.outputs.library }}
         run: |
@@ -223,6 +215,7 @@ jobs:
           fi
 
       - name: Test external bundle against installed library
+        if: ${{ !inputs.sdk-ci || matrix.slug != 'linux-amd64' }}
         env:
           LANCE_LIB_PATH: ${{ steps.native.outputs.library }}
         run: |
@@ -249,6 +242,7 @@ jobs:
           fi
 
       - name: Test external bundle with race detector
+        if: ${{ !inputs.sdk-ci || matrix.slug != 'linux-amd64' }}
         env:
           CGO_ENABLED: "1"
           LANCE_LIB_PATH: ${{ steps.native.outputs.library }}
@@ -275,131 +269,13 @@ jobs:
             exit 1
           fi
 
-      - name: Select published production library
+      - name: Test the SDK bundle, namespace, RTree and Blob v2
         if: ${{ !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
-        env:
-          LANCE_LIBRARY: ${{ steps.native.outputs.library }}
-          LANCE_HEADER: ${{ steps.native.outputs.header }}
-          LANCE_LIBRARY_SHA256: ${{ steps.native.outputs.library_sha256 }}
-          LANCE_ARCHIVE_SHA256: ${{ steps.native.outputs.archive_sha256 }}
-        run: |
-          set -euo pipefail
-          test -f "$LANCE_LIBRARY"
-          test -f "$LANCE_HEADER"
-          if command -v sha256sum >/dev/null 2>&1; then
-            library_sha=$(sha256sum "$LANCE_LIBRARY" | awk '{print $1}')
-            header_sha=$(sha256sum "$LANCE_HEADER" | awk '{print $1}')
-          else
-            library_sha=$(shasum -a 256 "$LANCE_LIBRARY" | awk '{print $1}')
-            header_sha=$(shasum -a 256 "$LANCE_HEADER" | awk '{print $1}')
-          fi
-          if [[ $library_sha != "$LANCE_LIBRARY_SHA256" ]]; then
-            echo "published library sha256 is $library_sha, acquisition record says $LANCE_LIBRARY_SHA256" >&2
-            exit 1
-          fi
-          # The lance-c release workflow strips the published libraries, so the
-          # verified archive bytes are the production packaging input unchanged.
-          {
-            echo "production_library: $LANCE_LIBRARY"
-            echo "production_library_sha256: $library_sha"
-            echo "production_library_bytes: $(wc -c < "$LANCE_LIBRARY" | tr -d ' ')"
-            echo "header_sha256: $header_sha"
-            echo "release_archive_sha256: $LANCE_ARCHIVE_SHA256"
-            echo "strip_applied: false"
-            echo "source: official lance-c release archive"
-          } | tee "$RUNNER_TEMP/evidence/production-library.txt"
+        run: scripts/test-bundled-runtime.sh
 
-      - name: Round-trip the published production library
-        if: ${{ !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
-        env:
-          CGO_ENABLED: "0"
-          LANCE_LIB_PATH: ${{ steps.native.outputs.library }}
-        run: |
-          set -euo pipefail
-          [[ -n ${LANCE_LIB_PATH:-} && -f $LANCE_LIB_PATH ]] || {
-            echo "published LANCE_LIB_PATH is missing: ${LANCE_LIB_PATH:-unset}" >&2
-            exit 1
-          }
-          log="$RUNNER_TEMP/evidence/published-roundtrip.log"
-          go run -tags lance_external_lib ./examples/roundtrip 2>&1 | tee "$log"
-          grep -Fqx 'Created, reopened and scanned 3 rows: [10 20 30]' "$log"
-
-      - name: Stage production-path candidate artifact module
-        if: ${{ !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
-        env:
-          LANCE_LIBRARY: ${{ steps.native.outputs.library }}
-          LANCE_HEADER: ${{ steps.native.outputs.header }}
-          LANCE_ARCHIVE_SHA256: ${{ steps.native.outputs.archive_sha256 }}
-          CANDIDATE_ROOT: ${{ runner.temp }}/candidate/${{ matrix.slug }}
-          MODULE_PATH: go.lance.org/liblance/${{ matrix.slug }}
-        run: |
-          set -euo pipefail
-          expected_module_path="go.lance.org/liblance/${TARGET//\//-}"
-          [[ $MODULE_PATH == "$expected_module_path" ]] || {
-            echo "candidate module path $MODULE_PATH does not match $expected_module_path" >&2
-            exit 1
-          }
-          ./scripts/sync-lance-c.sh \
-            --library "$LANCE_LIBRARY" \
-            --header "$LANCE_HEADER" \
-            --target "$TARGET" \
-            --module-path "$MODULE_PATH" \
-            --out "$CANDIDATE_ROOT"
-          selector="$CANDIDATE_ROOT/selector/lance_bundle_${TARGET_GOOS}_${TARGET_GOARCH}.go"
-          test -f "$selector"
-          test -f "$CANDIDATE_ROOT/module/go.mod"
-          test -f "$CANDIDATE_ROOT/module/artifact.go"
-          grep -Fq "//go:build !lance_external_lib && $TARGET_GOOS && $TARGET_GOARCH" "$selector"
-          grep -Fq "\"$MODULE_PATH\"" "$selector"
-          go -C internal/tools run ./verify-lance-c-artifact \
-            -module "$CANDIDATE_ROOT/module" \
-            -library "$LANCE_LIBRARY" \
-            -target "$TARGET" \
-            -module-path "$MODULE_PATH" | tee "$RUNNER_TEMP/evidence/artifact-verification.txt"
-          library_sha=$(sed -n 's/^production_library_sha256: //p' "$RUNNER_TEMP/evidence/production-library.txt")
-          [[ -n $library_sha ]] || {
-            echo "published library hash is missing from production evidence" >&2
-            exit 1
-          }
-          grep -Fqx "library_sha256=$library_sha" "$RUNNER_TEMP/evidence/artifact-verification.txt"
-          if [[ -n "$(git status --porcelain)" ]]; then
-            git status --porcelain >&2
-            echo "candidate staging changed the checkout; selectors must not be activated by this workflow" >&2
-            exit 1
-          fi
-          if command -v sha256sum >/dev/null 2>&1; then
-            selector_sha=$(sha256sum "$selector" | awk '{print $1}')
-          else
-            selector_sha=$(shasum -a 256 "$selector" | awk '{print $1}')
-          fi
-          {
-            echo "candidate_root: $CANDIDATE_ROOT"
-            echo "module_path: $MODULE_PATH"
-            echo "candidate_status: unpublished"
-            echo "source: official lance-c release archive"
-            echo "release_archive_sha256: $LANCE_ARCHIVE_SHA256"
-            echo "library: $LANCE_LIBRARY"
-            echo "library_sha256: $library_sha"
-            echo "module_files:"
-            find "$CANDIDATE_ROOT/module" -maxdepth 1 -type f -print | sort |
-              while IFS= read -r file; do
-                printf '  %s %s\n' "$(wc -c < "$file" | tr -d ' ')" "$(basename "$file")"
-              done
-            echo "selector: $(basename "$selector")"
-            echo "selector_sha256: $selector_sha"
-            echo "selector_activated: false"
-          } | tee "$RUNNER_TEMP/evidence/candidate-staging.txt"
-
-      - name: Upload production candidate artifact module
-        if: ${{ !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: unix-native-candidate-${{ matrix.slug }}
-          path: ${{ runner.temp }}/candidate/${{ matrix.slug }}
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-          overwrite: true
+      - name: Verify the quickstart and read-only deployment
+        if: ${{ !(inputs.candidate_run || inputs.candidate_artifact_sha256) && matrix.slug == 'linux-amd64' }}
+        run: scripts/verify-quickstart.sh
 
       - name: Upload native evidence
         if: always()

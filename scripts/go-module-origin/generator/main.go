@@ -26,7 +26,6 @@ import (
 const (
 	defaultModulePrefix = "go.lance.org/liblance"
 	defaultBaseURL      = "https://go.lance.org"
-	defaultVersion      = "v0.2.0-preview.1"
 )
 
 var (
@@ -59,8 +58,8 @@ type manifest struct {
 	Version        string   `json:"version"`
 	ModulePrefix   string   `json:"module_prefix"`
 	BaseURL        string   `json:"base_url"`
-	SourceCommit   string   `json:"source_commit"`
-	SourceRelease  string   `json:"source_release"`
+	NativeCommit   string   `json:"native_commit"`
+	NativeRelease  string   `json:"native_release"`
 	Time           string   `json:"time"`
 	Objects        []object `json:"objects"`
 	PublicKeyOrder []string `json:"public_key_order"`
@@ -70,16 +69,16 @@ func main() {
 	var (
 		candidates    = flag.String("candidates", "", "directory containing <target>/module candidate directories")
 		out           = flag.String("out", "", "output origin tree")
-		version       = flag.String("version", defaultVersion, "artifact module version")
+		version       = flag.String("version", "", "artifact module version")
 		timeValue     = flag.String("time", "", "RFC3339 .info time")
 		prefix        = flag.String("module-prefix", defaultModulePrefix, "module path prefix")
 		baseURL       = flag.String("base-url", defaultBaseURL, "public origin base URL")
 		license       = flag.String("license", "LICENSE", "license file to add to each module")
-		sourceCommit  = flag.String("source-commit", "", "source commit recorded in the manifest")
-		sourceRelease = flag.String("source-release", "", "Lance-C release recorded in the manifest")
+		nativeCommit  = flag.String("native-commit", "", "pinned lance-c commit")
+		nativeRelease = flag.String("native-release", "", "pinned lance-c release")
 	)
 	flag.Parse()
-	if *candidates == "" || *out == "" {
+	if *candidates == "" || *out == "" || *version == "" || *nativeCommit == "" || *nativeRelease == "" {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -96,16 +95,20 @@ func main() {
 		fmt.Fprintf(os.Stderr, "read license: %v\n", err)
 		os.Exit(1)
 	}
-	if err := os.RemoveAll(*out); err != nil {
-		fmt.Fprintf(os.Stderr, "clean output: %v\n", err)
+	if err := module.Check(strings.TrimSuffix(*prefix, "/")+"/linux-amd64", *version); err != nil || module.CanonicalVersion(*version) != *version {
+		fmt.Fprintf(os.Stderr, "invalid companion module version or path: %s@%s\n", *prefix, *version)
+		os.Exit(2)
+	}
+	if err := os.Mkdir(*out, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "create origin directory: %v\n", err)
 		os.Exit(1)
 	}
 	m := manifest{
 		Version:       *version,
 		ModulePrefix:  strings.TrimSuffix(*prefix, "/"),
 		BaseURL:       strings.TrimSuffix(*baseURL, "/"),
-		SourceCommit:  *sourceCommit,
-		SourceRelease: *sourceRelease,
+		NativeCommit:  *nativeCommit,
+		NativeRelease: *nativeRelease,
 		Time:          *timeValue,
 	}
 	for _, target := range targets {

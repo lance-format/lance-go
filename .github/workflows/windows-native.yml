@@ -14,14 +14,8 @@
 # shell; the script asserts the host/target architecture and compiler PE
 # machine instead of trusting the shell name.
 #
-# This is evidence only: it does not publish a release, tag, or Go module. After
-# the native gates pass, the script evaluates whether the actual DLL dependency
-# closure is OS-only. An eligible closure stages an unpublished artifact module
-# candidate for windows/<arch>, verified by the shared artifact verifier and
-# exercised by the external-tag roundtrip against the exact staged DLL. A redistributable or unclassified dependency blocks that candidate
-# explicitly after native evidence; hosted System32 presence is not treated as
-# OS-only availability. No push trigger is added, so pushing a topic branch
-# does not start a build before review.
+# CI can supply staged archives and companion bytes for the release PR.
+# A manual candidate run validates a downloaded C SDK on Windows amd64.
 name: Windows native
 
 on:
@@ -33,24 +27,14 @@ on:
       candidate_artifact_sha256:
         description: SHA-256 of the exact GitHub Actions artifact ZIP
         type: string
-  pull_request:
-    paths:
-      - ".github/workflows/windows-native.yml"
-      - "scripts/windows-native-verify.ps1"
-      - "scripts/windows-native/**"
-      - "internal/tools/check-abi-symbols/**"
-      - "internal/tools/sync-lance-c-gen/**"
-      - "internal/tools/artifactgen/**"
-      - "internal/tools/verify-lance-c-artifact/**"
-      - "examples/**"
-      - "internal/**"
-      - "internal/compat/**"
-      - "internal/benchmarks/**"
-      - "file/**"
-      - "namespace/**"
-      - "*.go"
-      - "go.mod"
-      - "go.sum"
+  workflow_call:
+    inputs:
+      origin-artifact:
+        description: Staged module origin for the release PR
+        type: string
+      release-tag:
+        description: Release whose native archive must match its Go companion
+        type: string
 
 permissions:
   contents: read
@@ -63,6 +47,7 @@ concurrency:
 env:
   CGO_ENABLED: "0"
   GOTOOLCHAIN: local
+  GOWORK: 'off'
 
 jobs:
   windows-native:
@@ -82,11 +67,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ inputs.origin-artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ (inputs.candidate_run || inputs.candidate_artifact_sha256) && '1.26.11' || '' }}
           go-version-file: go.mod
+          cache: ${{ inputs.origin-artifact == '' }}
           cache-dependency-path: go.sum
 
       - name: Verify and time the lance-c candidate SDK
@@ -98,9 +89,19 @@ jobs:
           python -u scripts/verify-lance-c-candidate.py --target windows/amd64 `
             --out "$env:RUNNER_TEMP/lance-c-release" --evidence "$env:RUNNER_TEMP/lance-c-candidate-evidence"
 
+      - name: Reuse the acquired C archive when releasing
+        if: ${{ inputs.origin-artifact != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: c-archive-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-native
+
       - name: Verify native Windows ${{ matrix.arch }}
         shell: pwsh
         timeout-minutes: 110
+        env:
+          LANCE_C_REQUIRE_COMPANION: ${{ inputs.release-tag != '' }}
+          LANCE_C_ARCHIVE_DIR: ${{ inputs.origin-artifact != '' && format('{0}/release-native', runner.temp) || '' }}
         run: |
           $nativeArgs = @('-Architecture', '${{ matrix.arch }}')
           $candidate = $env:LANCE_C_CANDIDATE_RUN -or $env:LANCE_C_CANDIDATE_SHA256
@@ -114,6 +115,11 @@ jobs:
           }
           exit $nativeExit
 
+      - name: Test the SDK bundle, namespace, RTree and Blob v2
+        if: ${{ !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
+        shell: bash
+        run: scripts/test-bundled-runtime.sh
+
       - name: Upload native evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -124,14 +130,3 @@ jobs:
             dist/windows-${{ matrix.arch }}-evidence
           if-no-files-found: warn
           retention-days: 14
-
-      - name: Upload unpublished production candidate
-        if: ${{ always() && !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-native-candidate-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/lance-windows-native-${{ matrix.arch }}/candidate
-          if-no-files-found: ignore
-          retention-days: 7
-          compression-level: 0
-          overwrite: true

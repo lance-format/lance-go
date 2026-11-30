@@ -99,6 +99,9 @@ func main() {
 	outFlag := flag.String("out", "", "new output directory; must not exist (absolute path; relative values resolve from the internal/tools module directory)")
 	pinFlag := flag.String("pin", "", "pin file with the upstream provenance constants (absolute path; relative values resolve from the internal/tools module directory; default: <root>/internal/ffi/upstream.go)")
 	candidateAssets := flag.String("candidate-assets", "", "directory containing a downloaded full Zstandard SDK and its sidecars, for validation with an explicit -pin")
+	archiveDir := flag.String("archive-dir", os.Getenv("LANCE_C_ARCHIVE_DIR"), "directory holding the pinned release archive and its published checksum sidecars")
+	prepare := flag.Bool("prepare-companion", false, "acquire the packaging input before its companion module exists")
+	requireCompanion := flag.Bool("require-companion", os.Getenv("LANCE_C_REQUIRE_COMPANION") == "true", "require the Go selector and pinned companion to match the release archive")
 	rootFlag := flag.String("root", "", "repository root that provides go.mod and internal/bundled (absolute path; relative values resolve from the internal/tools module directory; default: discovered from the current directory)")
 	headerIdentityFlag := flag.String("expected-header-identity", "", "expected composite SHA-256 of a split HEADER-MANIFEST; defaults to upstreamHeaderIdentitySHA256 when the pin records one")
 	headerManifestFlag := flag.String("expected-header-manifest", "", "expected split HEADER-MANIFEST file (absolute path; relative values resolve from the internal/tools module directory); its exact text digest is used as the identity")
@@ -128,7 +131,13 @@ func main() {
 		pin = filepath.Join(root, "internal", "ffi", "upstream.go")
 	}
 
-	if err := run(*targetFlag, *outFlag, pin, root, *headerIdentityFlag, *headerManifestFlag, *candidateAssets); err != nil {
+	options := acquisitionOptions{
+		candidateDir:     *candidateAssets,
+		archiveDir:       *archiveDir,
+		prepareCompanion: *prepare,
+		requireCompanion: *requireCompanion,
+	}
+	if err := run(*targetFlag, *outFlag, pin, root, *headerIdentityFlag, *headerManifestFlag, options); err != nil {
 		fail(err)
 	}
 }
@@ -160,12 +169,25 @@ type pinCheck struct {
 	want string
 }
 
-func run(targetName, outDir, pinFile, root, expectedIdentity, expectedManifestPath, candidateDir string) error {
+type acquisitionOptions struct {
+	candidateDir     string
+	archiveDir       string
+	prepareCompanion bool
+	requireCompanion bool
+}
+
+func run(targetName, outDir, pinFile, root, expectedIdentity, expectedManifestPath string, options acquisitionOptions) error {
+	if options.candidateDir != "" && (options.archiveDir != "" || options.prepareCompanion || options.requireCompanion) {
+		return errors.New("-candidate-assets cannot be combined with release staging options")
+	}
+	if options.prepareCompanion && options.requireCompanion {
+		return errors.New("-prepare-companion and -require-companion are mutually exclusive")
+	}
 	pinned, err := readPin(pinFile)
 	if err != nil {
 		return err
 	}
-	if candidateDir != "" && pinned.archiveFormat != tarZstd {
+	if options.candidateDir != "" && pinned.archiveFormat != tarZstd {
 		return errors.New("-candidate-assets requires upstreamArchiveFormat = \"tar.zst\"")
 	}
 	spec, err := resolveTarget(targetName)
@@ -186,7 +208,7 @@ func run(targetName, outDir, pinFile, root, expectedIdentity, expectedManifestPa
 		}
 		return fmt.Errorf("create output directory %s: %w", outDir, err)
 	}
-	if err := acquire(pinned, spec, outDir, root, expected, candidateDir); err != nil {
+	if err := acquire(pinned, spec, outDir, root, expected, options); err != nil {
 		return err
 	}
 
@@ -237,11 +259,15 @@ func loadHeaderExpectation(manifestPath, identity, pinIdentity string) (headerEx
 }
 
 // acquire verifies, extracts, and records one release archive.
-func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerExpectation, candidateDir string) error {
+func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerExpectation, options acquisitionOptions) error {
 	assetName := fmt.Sprintf("lance-c-%s-%s.%s", pinned.release, spec.triple, pinned.archiveFormat)
+	localDir := options.archiveDir
+	if options.candidateDir != "" {
+		localDir = options.candidateDir
+	}
 	source := assetSource{
-		releaseURL:   strings.TrimSuffix(pinned.repo, "/") + "/releases/download/" + url.PathEscape(pinned.release),
-		candidateDir: candidateDir,
+		releaseURL: strings.TrimSuffix(pinned.repo, "/") + "/releases/download/" + url.PathEscape(pinned.release),
+		localDir:   localDir,
 	}
 	archivePath := filepath.Join(outDir, assetName)
 	requireSHA512 := pinned.archiveFormat == tarZstd
@@ -250,8 +276,11 @@ func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerEx
 	fmt.Printf("read archive: %s\n", source.location(assetName))
 	downloaded, err := source.fetch(assetName, archivePath, requireSHA512)
 	if err != nil {
-		if candidateDir != "" {
+		if options.candidateDir != "" {
 			return fmt.Errorf("read candidate archive %s: %w", source.location(assetName), err)
+		}
+		if options.archiveDir != "" {
+			return fmt.Errorf("read staged release archive %s: %w", source.location(assetName), err)
 		}
 		return fmt.Errorf("download %s: %w; lance-c %s must publish the %s archive %s, and this command will not fall back to a source build",
 			source.location(assetName), err, pinned.release, spec.name, assetName)
@@ -304,9 +333,15 @@ func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerEx
 		}
 	}
 
-	independent, err := verifyIndependentIdentity(root, spec, pinned, librarySHA, librarySize)
-	if err != nil {
-		return err
+	independent := independentIdentity{status: "inactive", reason: "preparing the companion module"}
+	if !options.prepareCompanion {
+		independent, err = verifyIndependentIdentity(root, spec, pinned, librarySHA, librarySize)
+		if err != nil {
+			return err
+		}
+	}
+	if options.requireCompanion && independent.status != "verified" {
+		return fmt.Errorf("%s must use the pinned companion: %s", spec.name, independent.reason)
 	}
 	if independent.status == "verified" {
 		fmt.Printf("independent identity: %s matches %s\n", librarySHA, independent.module)
@@ -344,8 +379,10 @@ func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerEx
 		"independent_identity_module=" + independent.module,
 		"independent_identity_status=" + independent.status,
 	}
-	if candidateDir != "" {
+	if options.candidateDir != "" {
 		record = append(record, "archive_source=local-candidate")
+	} else if options.archiveDir != "" {
+		record = append(record, "archive_source=staged-release")
 	}
 	if requireSHA512 {
 		record = append(record,
@@ -664,20 +701,20 @@ func resolveTarget(name string) (targetSpec, error) {
 }
 
 type assetSource struct {
-	releaseURL   string
-	candidateDir string
+	releaseURL string
+	localDir   string
 }
 
 func (source assetSource) location(name string) string {
-	if source.candidateDir != "" {
-		return filepath.Join(source.candidateDir, name)
+	if source.localDir != "" {
+		return filepath.Join(source.localDir, name)
 	}
 	return source.releaseURL + "/" + name
 }
 
 func (source assetSource) fetch(name, destination string, requireSHA512 bool) (downloadedFile, error) {
 	location := source.location(name)
-	if source.candidateDir == "" {
+	if source.localDir == "" {
 		return download(location, destination, requireSHA512)
 	}
 	file, err := os.Open(location)

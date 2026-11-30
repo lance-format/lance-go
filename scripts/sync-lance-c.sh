@@ -178,8 +178,6 @@ sync-lance-c: wrote $out_dir
   module:   $out_dir/module
   selector: $out_dir/selector/lance_bundle_${target//\//_}.go
 
-Next steps:
-  1. Publish module/ at $module_path and add it to the root module requirements.
-  2. Copy the generated selector into internal/bundled and rebuild the root module.
-  3. Repeat for each target, then verify a cold-cache consumer build on NieR.
+Use the module output when generating the origin using RELEASING.md.
+The release PR carries the generated selector and final module requirements.
 EOF

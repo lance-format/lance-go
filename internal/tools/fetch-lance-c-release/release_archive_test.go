@@ -73,7 +73,7 @@ func TestAcquireRejectsUnverifiedZstdArchive(t *testing.T) {
 			selected := pinned
 			selected.repo = server.URL
 			out := t.TempDir()
-			err := acquire(selected, spec, out, "", headerExpectation{}, "")
+			err := acquire(selected, spec, out, "", headerExpectation{}, acquisitionOptions{})
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("acquire = %v, want %q", err, test.want)
 			}
@@ -126,7 +126,7 @@ func TestAcquireFullSDKFixtures(t *testing.T) {
 						t.Fatal("fixture has no expected identities for this target and format")
 					}
 					out := t.TempDir()
-					if err := acquire(pinned, spec, out, root, headerExpectation{identity: pinned.headerIdentitySHA}, ""); err != nil {
+					if err := acquire(pinned, spec, out, root, headerExpectation{identity: pinned.headerIdentitySHA}, acquisitionOptions{}); err != nil {
 						t.Fatal(err)
 					}
 					record, err := readRecord(filepath.Join(out, recordName))

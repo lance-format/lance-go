@@ -5,7 +5,7 @@ Default builds and the bundled test paths use `CGO_ENABLED=0` and need no C
 toolchain, Rust toolchain or system Lance installation. The
 [development reference](docs/development.md) covers the loader, build tags,
 native ABI checks and the full test matrix; [RELEASING.md](RELEASING.md) covers
-artifact publication, public-consumer acceptance and release handoff.
+artifact publication and the public registry and runtime checks.
 
 ## Where to look
 
@@ -15,8 +15,7 @@ artifact publication, public-consumer acceptance and release handoff.
 | API usage and runnable examples | [docs/api-guide.md](docs/api-guide.md) |
 | Build, test, ABI, loader and Go version policy | [docs/development.md](docs/development.md) |
 | Native module design, scope and validation lanes | [docs/native-packages.md](docs/native-packages.md) |
-| Release, artifacts, public consumers and docs handoff | [RELEASING.md](RELEASING.md) |
-| Public-consumer drivers | [Unix](scripts/public-consumer/README.md), [Windows](scripts/public-consumer/WINDOWS.md) |
+| Release preparation and publication | [RELEASING.md](RELEASING.md) |
 
 ## Build and test
 
@@ -33,12 +32,10 @@ CGO_ENABLED=0 go build -tags lance_external_lib ./...
 CGO_ENABLED=0 go test -tags lance_external_lib ./...
 ```
 
-The unit suite does not require a preinstalled native library. On `linux/amd64`
-the default build supplies the published bundle; native tests on other targets
-and the external-tag suite need a matching library, normally through
-`LANCE_LIB_PATH`. The race lane intentionally uses `CGO_ENABLED=1` so Go's race
-detector can run against that library. See
-[Testing](docs/development.md#testing) for the default, external-library, race
+The default build supplies the Go companion on each supported target. Run the
+external-tag suite with a matching library at an absolute `LANCE_LIB_PATH`.
+The race lane uses `CGO_ENABLED=1` to run the Go race detector against that
+library. The [testing reference](docs/development.md#testing) lists the native
 and RTree test commands.
 
 ## Compatibility checks
@@ -71,32 +68,26 @@ A pin change requires the full companion release sequence in
 
 ## Consumer verification
 
-The loader performs no network I/O. Go module resolution downloads the selected
-artifact, so a build from a warm module cache and the resulting binary need no
-network. The acceptance drivers start from cold caches; a warm-cache run does
-not replace them.
+The loader makes no network calls. Go resolves the pinned module during the
+build, and the executable can extract and load its library at runtime.
 
-On `linux/amd64`, the exact-head quickstart check builds a consumer module
-outside the checkout and covers the bundled library plus the read-only
-`LANCE_LIB_PATH` path:
+Run the Linux amd64 quickstart from your checkout. It tests the bundled
+library and the explicit `LANCE_LIB_PATH` path with a read-only cache location.
 
 ```sh
-LANCE_GO_QUICKSTART_SOURCE_DIR="$PWD" ./scripts/verify-quickstart.sh
+./scripts/verify-quickstart.sh
 ```
 
-An external consumer builds with `-tags lance_external_lib`, sets an absolute
-`LANCE_LIB_PATH`, and must not link, embed or extract the artifact package. Its
-library must come from the same SDK release. Public acceptance runs from an
-exact published tag through the maintained
-[Unix](scripts/public-consumer/README.md) or
-[Windows](scripts/public-consumer/WINDOWS.md) driver; those guides define the
-checks and cache requirements.
+Build an external consumer with `-tags lance_external_lib` and set an
+absolute `LANCE_LIB_PATH` to the library from the same SDK release. The
+[release workflow](RELEASING.md#publish-after-merge) verifies the exact
+published version through the public Go proxy.
 
 ## Pull requests and release handoff
 
 Keep a pull request focused and describe the behavior change, the commands you
-ran, and any platform or native coverage you could not exercise. CI and the
-workflow files are the source of truth for required checks.
+ran, and any platform or native coverage you could not exercise. GitHub branch
+protection defines the required status checks.
 
 Version-specific release notes and `CHANGELOG.md` entries are written during
 release handoff. A change that needs a new native chain, a reviewed API
