@@ -27,6 +27,9 @@ on:
       candidate_artifact_sha256:
         description: SHA-256 of the exact GitHub Actions artifact ZIP
         type: string
+      candidate_identity:
+        description: Independently verified producer identity JSON for the candidate SDK
+        type: string
   workflow_call:
     inputs:
       origin-artifact:
@@ -84,6 +87,7 @@ jobs:
         if: ${{ inputs.candidate_run || inputs.candidate_artifact_sha256 }}
         env:
           GH_TOKEN: ${{ github.token }}
+          LANCE_C_CANDIDATE_IDENTITY: ${{ inputs.candidate_identity }}
         shell: pwsh
         run: |
           python -u scripts/verify-lance-c-candidate.py --target windows/amd64 `
