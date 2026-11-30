@@ -228,6 +228,15 @@ release publishes the selected asset and its required sidecars for every target.
 Both formats require `<archive>.sha256`. Zstandard also requires
 `<archive>.sha512`. Each checksum file names the exact archive basename.
 
+To check an uploaded SDK before switching the pin, dispatch `Unix native` or
+`Windows native` with `candidate_run` set to the `lance-format/lance-c` branch
+`Release` run ID and `candidate_artifact_sha256` set to the lowercase SHA-256 of
+the target's Actions artifact ZIP. Each dispatch selects its amd64 runner and
+compares the candidate's native payload with the pinned public SDK. The evidence
+includes both acquisitions, the artifact transfer and verification times, and
+the Windows native consumer result when applicable. Candidate dispatches stop
+before companion module generation.
+
 ```sh
 : "${TARGET:?target as GOOS/GOARCH, for example linux/amd64}"
 : "${RELEASE_OUT:?absolute new output directory}"

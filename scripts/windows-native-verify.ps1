@@ -11,7 +11,8 @@
 # adds abi_header=, which selects the validated single file or split directory
 # for the ABI checker; this script stages and uses both. It never builds lance-c
 # from source and never falls back to a source build; a missing or mismatched
-# asset fails the run.
+# asset fails the run. -CandidateReleaseDir runs the native checks on the
+# verified SDK output from the manual candidate comparison.
 #
 # PE provenance, export/header agreement, delay-load and import closure, the
 # native C consumer, and the Go lanes all run on the staged DLL. Only after
@@ -38,7 +39,8 @@ param(
 	[string]$RepoRoot = "",
 	[string]$WorkDir = "",
 	[string]$StageDir = "",
-	[string]$EvidenceDir = ""
+	[string]$EvidenceDir = "",
+	[string]$CandidateReleaseDir = ""
 )
 
 Set-StrictMode -Version Latest
@@ -95,6 +97,7 @@ foreach ($path in @($WorkDir, $StageDir, $EvidenceDir)) {
 }
 
 $script:Step = "setup"
+$script:NativeInput = if ($CandidateReleaseDir) { "lance-c-candidate-sdk" } else { "official-lance-c-release" }
 $script:ExitCode = 0
 $script:Status = "RUNNING"
 $script:StatusMessage = ""
@@ -233,7 +236,7 @@ function Write-Summary {
 		"| Go full SDK, default tag with supplied DLL | $script:GoDefaultResult |",
 		"| Go race, external tag | $script:GoRaceResult |",
 		"",
-		"The native input is the official lance-c release archive pinned in internal/ffi/upstream.go. The shared acquisition tool verified the published per-asset checksum, the pinned header hash, and the PE machine; the staged DLL is copied byte for byte from the verified archive and no source build ran.",
+		"Native input: $script:NativeInput. The acquisition tool verified the archive checksums, the pinned header hash, and the PE machine. The staged DLL preserves the verified bytes.",
 		"The native C consumer and the full Go SDK suites are evidence for the staged DLL. The default-tag suite supplies the DLL through LANCE_LIB_PATH and is not a cold default bundle. These runs do not establish a cold external or public consumer, or a supported distribution.",
 		"A generated Windows companion is an unpublished CI candidate only. No selector is activated, no module requirement is added, and no module is published.",
 		"The single-DLL companion requires an OS-only dependency closure. Direct and delay-load imports are classified by module name. A redistributable or unclassified import blocks the production candidate after native evidence; the result is recorded as BLOCKED, not PASS.",
@@ -950,23 +953,31 @@ try {
 	}
 
 	$script:Step = "acquire"
-	$releaseDir = Join-Path $WorkDir "lance-c-release"
 	$acquireLog = Join-Path $EvidenceDir "acquire-lance-c-release.txt"
-	Push-Location $RepoRoot
-	try {
-		Invoke-Logged -FilePath "go" -ArgumentList @(
-			"-C", "internal/tools", "run", "./fetch-lance-c-release",
-			"-target", "windows/$Architecture",
-			"-out", $releaseDir
-		) -LogPath $acquireLog -Label "acquire pinned lance-c release"
-	} finally {
-		Pop-Location
+	if ($CandidateReleaseDir) {
+		$releaseDir = [IO.Path]::GetFullPath($CandidateReleaseDir)
+		Copy-Item -LiteralPath (Join-Path $releaseDir "acquisition.txt") -Destination $acquireLog
+	} else {
+		$releaseDir = Join-Path $WorkDir "lance-c-release"
+		Push-Location $RepoRoot
+		try {
+			Invoke-Logged -FilePath "go" -ArgumentList @(
+				"-C", "internal/tools", "run", "./fetch-lance-c-release",
+				"-target", "windows/$Architecture",
+				"-out", $releaseDir
+			) -LogPath $acquireLog -Label "acquire pinned lance-c release"
+		} finally {
+			Pop-Location
+		}
 	}
 	$acquisitionPath = Join-Path $releaseDir "acquisition.txt"
 	if (-not (Test-Path -LiteralPath $acquisitionPath -PathType Leaf)) {
 		throw "acquisition record not found at $acquisitionPath"
 	}
 	$acquisition = Read-AcquisitionRecord -Path $acquisitionPath
+	if ($CandidateReleaseDir -and $acquisition["archive_source"] -ne "local-candidate") {
+		throw "candidate acquisition record must come from the candidate SDK reader"
+	}
 	if ($acquisition["target"] -ne "windows/$Architecture") {
 		throw "acquisition target is $($acquisition['target']), want windows/$Architecture"
 	}
@@ -999,7 +1010,7 @@ try {
 	$provenance = @(
 		"architecture: $Architecture",
 		"target_triple: $($script:TargetTriple)",
-		"native_input: official lance-c release archive",
+		"native_input: $script:NativeInput",
 		"upstream_repo: $upstreamRepo",
 		"upstream_release: $($script:UpstreamRelease)",
 		"upstream_commit: $sourceCommit",
@@ -1137,7 +1148,7 @@ try {
 	$manifest = @(
 		"architecture=$Architecture",
 		"target_triple=$($script:TargetTriple)",
-		"native_input=official-lance-c-release",
+		"native_input=$script:NativeInput",
 		"upstream_repo=$upstreamRepo",
 		"upstream_release=$($script:UpstreamRelease)",
 		"upstream_commit=$sourceCommit",
@@ -1538,7 +1549,7 @@ try {
 	}
 	$script:CrtLoadedModules = "before=$($crtPhases['loaded_crt_modules_before']); after=$($crtPhases['loaded_crt_modules_after'])"
 	$crtContractLines = @(
-		"native_input=official-lance-c-release",
+		"native_input=$script:NativeInput",
 		"release_archive=$($script:ArchiveName)",
 		"release_archive_sha256=$($script:ArchiveSha256)",
 		"native_commit=$sourceCommit",
@@ -1712,6 +1723,14 @@ try {
 	}
 
 	$fullSdkRecords | Set-Content -LiteralPath (Join-Path $EvidenceDir "go-full-sdk.txt")
+
+	if ($CandidateReleaseDir) {
+		$script:Step = "complete"
+		Set-Status "PASS" "all native Windows $Architecture candidate SDK checks passed"
+		Write-Summary
+		Stop-ScriptTranscript
+		exit 0
+	}
 
 	$script:Step = "production-eligibility"
 	$eligibility = Get-ProductionEligibility -Records $script:DependencyRecords

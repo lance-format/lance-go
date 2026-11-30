@@ -26,6 +26,13 @@ name: Windows native
 
 on:
   workflow_dispatch:
+    inputs:
+      candidate_run:
+        description: lance-c branch Release run ID for the amd64 target
+        type: string
+      candidate_artifact_sha256:
+        description: SHA-256 of the exact GitHub Actions artifact ZIP
+        type: string
   pull_request:
     paths:
       - ".github/workflows/windows-native.yml"
@@ -47,6 +54,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: windows-native-${{ github.event.pull_request.number || github.ref }}
@@ -59,16 +67,15 @@ env:
 jobs:
   windows-native:
     name: windows-native-${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.arch == 'amd64' && 'windows-2022' || 'windows-11-vs2026-arm' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: amd64
-            runner: windows-2022
-          - arch: arm64
-            runner: windows-11-vs2026-arm
+        arch: ${{ fromJSON((inputs.candidate_run || inputs.candidate_artifact_sha256) && '["amd64"]' || '["amd64","arm64"]') }}
+    env:
+      LANCE_C_CANDIDATE_RUN: ${{ inputs.candidate_run }}
+      LANCE_C_CANDIDATE_SHA256: ${{ inputs.candidate_artifact_sha256 }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,13 +85,34 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          go-version: ${{ (inputs.candidate_run || inputs.candidate_artifact_sha256) && '1.26.11' || '' }}
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      - name: Verify published native Windows ${{ matrix.arch }}
+      - name: Verify and time the lance-c candidate SDK
+        if: ${{ inputs.candidate_run || inputs.candidate_artifact_sha256 }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          python -u scripts/verify-lance-c-candidate.py --target windows/amd64 `
+            --out "$env:RUNNER_TEMP/lance-c-release" --evidence "$env:RUNNER_TEMP/lance-c-candidate-evidence"
+
+      - name: Verify native Windows ${{ matrix.arch }}
         shell: pwsh
         timeout-minutes: 110
-        run: pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./scripts/windows-native-verify.ps1 -Architecture ${{ matrix.arch }}
+        run: |
+          $nativeArgs = @('-Architecture', '${{ matrix.arch }}')
+          $candidate = $env:LANCE_C_CANDIDATE_RUN -or $env:LANCE_C_CANDIDATE_SHA256
+          if ($candidate) {
+            $nativeArgs += @('-CandidateReleaseDir', "$env:RUNNER_TEMP/lance-c-release")
+          }
+          pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./scripts/windows-native-verify.ps1 @nativeArgs
+          $nativeExit = $LASTEXITCODE
+          if ($candidate) {
+            Copy-Item -Path "$env:RUNNER_TEMP/lance-c-candidate-evidence/*" -Destination 'dist/windows-${{ matrix.arch }}-evidence'
+          }
+          exit $nativeExit
 
       - name: Upload native evidence
         if: always()
@@ -98,7 +126,7 @@ jobs:
           retention-days: 14
 
       - name: Upload unpublished production candidate
-        if: always()
+        if: ${{ always() && !(inputs.candidate_run || inputs.candidate_artifact_sha256) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-native-candidate-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}

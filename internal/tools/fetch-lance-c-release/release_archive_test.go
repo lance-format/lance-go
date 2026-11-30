@@ -40,8 +40,8 @@ func TestAcquireRejectsUnverifiedZstdArchive(t *testing.T) {
 		want   string
 	}{
 		{name: "unpublished archive", omit: asset, want: "must publish the linux/amd64 archive " + asset},
-		{name: "missing sha256", omit: asset + ".sha256", want: "must publish " + asset + ".sha256"},
-		{name: "missing sha512", omit: asset + ".sha512", want: "must publish " + asset + ".sha512"},
+		{name: "missing sha256", omit: asset + ".sha256", want: "must provide " + asset + ".sha256"},
+		{name: "missing sha512", omit: asset + ".sha512", want: "must provide " + asset + ".sha512"},
 		{name: "sha256 names XZ", sha256: digest256 + "  " + strings.TrimSuffix(asset, ".zst") + ".xz\n", want: "do not belong together"},
 		{name: "sha512 names another target", sha512: digest512 + "  " + otherAsset + "\n", want: "do not belong together"},
 		{name: "malformed sha512", sha512: sidecar256, want: "lowercase SHA-512"},
@@ -73,7 +73,7 @@ func TestAcquireRejectsUnverifiedZstdArchive(t *testing.T) {
 			selected := pinned
 			selected.repo = server.URL
 			out := t.TempDir()
-			err := acquire(selected, spec, out, "", headerExpectation{})
+			err := acquire(selected, spec, out, "", headerExpectation{}, "")
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("acquire = %v, want %q", err, test.want)
 			}
@@ -126,7 +126,7 @@ func TestAcquireFullSDKFixtures(t *testing.T) {
 						t.Fatal("fixture has no expected identities for this target and format")
 					}
 					out := t.TempDir()
-					if err := acquire(pinned, spec, out, root, headerExpectation{identity: pinned.headerIdentitySHA}); err != nil {
+					if err := acquire(pinned, spec, out, root, headerExpectation{identity: pinned.headerIdentitySHA}, ""); err != nil {
 						t.Fatal(err)
 					}
 					record, err := readRecord(filepath.Join(out, recordName))

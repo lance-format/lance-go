@@ -98,6 +98,7 @@ func main() {
 	targetFlag := flag.String("target", "", "target to acquire as GOOS/GOARCH: linux/amd64, linux/arm64, darwin/arm64, windows/amd64, or windows/arm64")
 	outFlag := flag.String("out", "", "new output directory; must not exist (absolute path; relative values resolve from the internal/tools module directory)")
 	pinFlag := flag.String("pin", "", "pin file with the upstream provenance constants (absolute path; relative values resolve from the internal/tools module directory; default: <root>/internal/ffi/upstream.go)")
+	candidateAssets := flag.String("candidate-assets", "", "directory containing a downloaded full Zstandard SDK and its sidecars, for validation with an explicit -pin")
 	rootFlag := flag.String("root", "", "repository root that provides go.mod and internal/bundled (absolute path; relative values resolve from the internal/tools module directory; default: discovered from the current directory)")
 	headerIdentityFlag := flag.String("expected-header-identity", "", "expected composite SHA-256 of a split HEADER-MANIFEST; defaults to upstreamHeaderIdentitySHA256 when the pin records one")
 	headerManifestFlag := flag.String("expected-header-manifest", "", "expected split HEADER-MANIFEST file (absolute path; relative values resolve from the internal/tools module directory); its exact text digest is used as the identity")
@@ -119,12 +120,15 @@ func main() {
 		}
 		root = discovered
 	}
+	if *candidateAssets != "" && *pinFlag == "" {
+		fail(errors.New("-candidate-assets requires an explicit -pin"))
+	}
 	pin := *pinFlag
 	if pin == "" {
 		pin = filepath.Join(root, "internal", "ffi", "upstream.go")
 	}
 
-	if err := run(*targetFlag, *outFlag, pin, root, *headerIdentityFlag, *headerManifestFlag); err != nil {
+	if err := run(*targetFlag, *outFlag, pin, root, *headerIdentityFlag, *headerManifestFlag, *candidateAssets); err != nil {
 		fail(err)
 	}
 }
@@ -156,10 +160,13 @@ type pinCheck struct {
 	want string
 }
 
-func run(targetName, outDir, pinFile, root, expectedIdentity, expectedManifestPath string) error {
+func run(targetName, outDir, pinFile, root, expectedIdentity, expectedManifestPath, candidateDir string) error {
 	pinned, err := readPin(pinFile)
 	if err != nil {
 		return err
+	}
+	if candidateDir != "" && pinned.archiveFormat != tarZstd {
+		return errors.New("-candidate-assets requires upstreamArchiveFormat = \"tar.zst\"")
 	}
 	spec, err := resolveTarget(targetName)
 	if err != nil {
@@ -179,7 +186,7 @@ func run(targetName, outDir, pinFile, root, expectedIdentity, expectedManifestPa
 		}
 		return fmt.Errorf("create output directory %s: %w", outDir, err)
 	}
-	if err := acquire(pinned, spec, outDir, root, expected); err != nil {
+	if err := acquire(pinned, spec, outDir, root, expected, candidateDir); err != nil {
 		return err
 	}
 
@@ -229,28 +236,33 @@ func loadHeaderExpectation(manifestPath, identity, pinIdentity string) (headerEx
 	return expected, nil
 }
 
-// acquire downloads, verifies, extracts, and records one release archive.
-func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerExpectation) error {
+// acquire verifies, extracts, and records one release archive.
+func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerExpectation, candidateDir string) error {
 	assetName := fmt.Sprintf("lance-c-%s-%s.%s", pinned.release, spec.triple, pinned.archiveFormat)
-	baseURL := strings.TrimSuffix(pinned.repo, "/") + "/releases/download/" + url.PathEscape(pinned.release)
-	assetURL := baseURL + "/" + assetName
+	source := assetSource{
+		releaseURL:   strings.TrimSuffix(pinned.repo, "/") + "/releases/download/" + url.PathEscape(pinned.release),
+		candidateDir: candidateDir,
+	}
 	archivePath := filepath.Join(outDir, assetName)
 	requireSHA512 := pinned.archiveFormat == tarZstd
 
 	transferStarted := time.Now()
-	fmt.Printf("download: %s\n", assetURL)
-	downloaded, err := download(assetURL, archivePath, requireSHA512)
+	fmt.Printf("read archive: %s\n", source.location(assetName))
+	downloaded, err := source.fetch(assetName, archivePath, requireSHA512)
 	if err != nil {
+		if candidateDir != "" {
+			return fmt.Errorf("read candidate archive %s: %w", source.location(assetName), err)
+		}
 		return fmt.Errorf("download %s: %w; lance-c %s must publish the %s archive %s, and this command will not fall back to a source build",
-			assetURL, err, pinned.release, spec.name, assetName)
+			source.location(assetName), err, pinned.release, spec.name, assetName)
 	}
 	fmt.Printf("archive transfer and hashing: %s (%d bytes)\n", time.Since(transferStarted), downloaded.size)
 
-	if err := archiveSHA256.verifySidecar(assetName, assetURL, archivePath, downloaded.sha256); err != nil {
+	if err := archiveSHA256.verifySidecar(source, assetName, archivePath, downloaded.sha256); err != nil {
 		return err
 	}
 	if requireSHA512 {
-		if err := archiveSHA512.verifySidecar(assetName, assetURL, archivePath, downloaded.sha512); err != nil {
+		if err := archiveSHA512.verifySidecar(source, assetName, archivePath, downloaded.sha512); err != nil {
 			return err
 		}
 	}
@@ -310,12 +322,12 @@ func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerEx
 		"upstream_header_sha256=" + pinned.headerSHA,
 		"archive=" + archivePath,
 		"archive_name=" + assetName,
-		"archive_url=" + assetURL,
+		"archive_url=" + source.location(assetName),
 		"archive_size=" + strconv.FormatInt(downloaded.size, 10),
 		"archive_sha256=" + downloaded.sha256,
 		"published_checksum=" + archivePath + archiveSHA256.suffix,
 		"published_checksum_name=" + assetName + archiveSHA256.suffix,
-		"published_checksum_url=" + assetURL + archiveSHA256.suffix,
+		"published_checksum_url=" + source.location(assetName+archiveSHA256.suffix),
 		"published_sha256=" + downloaded.sha256,
 		"header=" + headerPath,
 		"header_sha256=" + headerSHA,
@@ -332,12 +344,15 @@ func acquire(pinned pin, spec targetSpec, outDir, root string, expected headerEx
 		"independent_identity_module=" + independent.module,
 		"independent_identity_status=" + independent.status,
 	}
+	if candidateDir != "" {
+		record = append(record, "archive_source=local-candidate")
+	}
 	if requireSHA512 {
 		record = append(record,
 			"archive_sha512="+downloaded.sha512,
 			"published_checksum_sha512="+archivePath+archiveSHA512.suffix,
 			"published_checksum_sha512_name="+assetName+archiveSHA512.suffix,
-			"published_checksum_sha512_url="+assetURL+archiveSHA512.suffix,
+			"published_checksum_sha512_url="+source.location(assetName+archiveSHA512.suffix),
 			"published_sha512="+downloaded.sha512,
 		)
 	}
@@ -648,6 +663,31 @@ func resolveTarget(name string) (targetSpec, error) {
 	return targetSpec{}, fmt.Errorf("unsupported -target %q; supported targets: %s", name, strings.Join(supported, ", "))
 }
 
+type assetSource struct {
+	releaseURL   string
+	candidateDir string
+}
+
+func (source assetSource) location(name string) string {
+	if source.candidateDir != "" {
+		return filepath.Join(source.candidateDir, name)
+	}
+	return source.releaseURL + "/" + name
+}
+
+func (source assetSource) fetch(name, destination string, requireSHA512 bool) (downloadedFile, error) {
+	location := source.location(name)
+	if source.candidateDir == "" {
+		return download(location, destination, requireSHA512)
+	}
+	file, err := os.Open(location)
+	if err != nil {
+		return downloadedFile{}, err
+	}
+	defer file.Close()
+	return writeDownload(file, destination, requireSHA512)
+}
+
 type checksumSpec struct {
 	algorithm crypto.Hash
 	suffix    string
@@ -658,14 +698,14 @@ var (
 	archiveSHA512 = checksumSpec{algorithm: crypto.SHA512, suffix: ".sha512"}
 )
 
-func (checksum checksumSpec) verifySidecar(assetName, assetURL, archivePath, observed string) error {
+func (checksum checksumSpec) verifySidecar(source assetSource, assetName, archivePath, observed string) error {
 	checksumName := assetName + checksum.suffix
-	checksumURL := assetURL + checksum.suffix
+	checksumLocation := source.location(checksumName)
 	checksumPath := archivePath + checksum.suffix
-	fmt.Printf("download: %s\n", checksumURL)
-	if _, err := download(checksumURL, checksumPath, false); err != nil {
-		return fmt.Errorf("download published checksum %s: %w; the release must publish %s next to the archive",
-			checksumURL, err, checksumName)
+	fmt.Printf("read checksum: %s\n", checksumLocation)
+	if _, err := source.fetch(checksumName, checksumPath, false); err != nil {
+		return fmt.Errorf("read checksum %s: %w; the SDK must provide %s next to the archive",
+			checksumLocation, err, checksumName)
 	}
 	data, err := os.ReadFile(checksumPath)
 	if err != nil {
@@ -758,7 +798,10 @@ func downloadOnce(client *http.Client, source, destination string, requireSHA512
 	if response.StatusCode != http.StatusOK {
 		return downloadedFile{}, statusError{code: response.StatusCode, status: response.Status}
 	}
+	return writeDownload(response.Body, destination, requireSHA512)
+}
 
+func writeDownload(source io.Reader, destination string, requireSHA512 bool) (downloadedFile, error) {
 	file, err := os.Create(destination)
 	if err != nil {
 		return downloadedFile{}, err
@@ -770,7 +813,7 @@ func downloadOnce(client *http.Client, source, destination string, requireSHA512
 		sha512Digest = sha512.New()
 		writers = append(writers, sha512Digest)
 	}
-	size, copyErr := io.Copy(io.MultiWriter(writers...), response.Body)
+	size, copyErr := io.Copy(io.MultiWriter(writers...), source)
 	closeErr := file.Close()
 	if copyErr != nil {
 		os.Remove(destination)

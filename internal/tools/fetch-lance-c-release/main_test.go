@@ -922,7 +922,7 @@ func TestAcquireSplitHeaders(t *testing.T) {
 		if err := os.MkdirAll(out, 0o755); err != nil {
 			t.Fatalf("create output: %v", err)
 		}
-		if err := acquire(pinned, spec, out, root, headerExpectation{manifest: manifest, identity: identity}); err != nil {
+		if err := acquire(pinned, spec, out, root, headerExpectation{manifest: manifest, identity: identity}, ""); err != nil {
 			t.Fatalf("acquire: %v", err)
 		}
 		gotManifest, err := os.ReadFile(filepath.Join(out, headeridentity.ManifestName))
@@ -969,7 +969,7 @@ func TestAcquireSplitHeaders(t *testing.T) {
 		if err := os.MkdirAll(out, 0o755); err != nil {
 			t.Fatalf("create output: %v", err)
 		}
-		if err := acquire(pinned, spec, out, root, headerExpectation{identity: identity}); err != nil {
+		if err := acquire(pinned, spec, out, root, headerExpectation{identity: identity}, ""); err != nil {
 			t.Fatalf("acquire: %v", err)
 		}
 	})
@@ -979,7 +979,7 @@ func TestAcquireSplitHeaders(t *testing.T) {
 		if err := os.MkdirAll(out, 0o755); err != nil {
 			t.Fatalf("create output: %v", err)
 		}
-		err := acquire(pinned, spec, out, root, headerExpectation{})
+		err := acquire(pinned, spec, out, root, headerExpectation{}, "")
 		if err == nil || !strings.Contains(err.Error(), "requires an expected identity") {
 			t.Fatalf("acquire error = %v, want a missing-identity error", err)
 		}
@@ -990,7 +990,7 @@ func TestAcquireSplitHeaders(t *testing.T) {
 		if err := os.MkdirAll(out, 0o755); err != nil {
 			t.Fatalf("create output: %v", err)
 		}
-		err := acquire(pinned, spec, out, root, headerExpectation{identity: strings.Repeat("0", 64)})
+		err := acquire(pinned, spec, out, root, headerExpectation{identity: strings.Repeat("0", 64)}, "")
 		if err == nil || !strings.Contains(err.Error(), "header set identity") {
 			t.Fatalf("acquire error = %v, want an identity mismatch", err)
 		}
@@ -999,7 +999,7 @@ func TestAcquireSplitHeaders(t *testing.T) {
 	t.Run("umbrella differs from pin", func(t *testing.T) {
 		wrongPin := pinned
 		wrongPin.headerSHA = strings.Repeat("0", 64)
-		err := acquire(wrongPin, spec, t.TempDir(), root, headerExpectation{manifest: manifest, identity: identity})
+		err := acquire(wrongPin, spec, t.TempDir(), root, headerExpectation{manifest: manifest, identity: identity}, "")
 		if err == nil || !strings.Contains(err.Error(), "does not contain the pinned header") {
 			t.Fatalf("acquire error = %v, want a pinned umbrella mismatch", err)
 		}
@@ -1041,7 +1041,7 @@ func TestAcquireSplitHeaders(t *testing.T) {
 		if err := os.MkdirAll(out, 0o755); err != nil {
 			t.Fatalf("create output: %v", err)
 		}
-		if err := acquire(crlfPin, spec, out, root, headerExpectation{manifest: manifest, identity: identity}); err != nil {
+		if err := acquire(crlfPin, spec, out, root, headerExpectation{manifest: manifest, identity: identity}, ""); err != nil {
 			t.Fatalf("acquire CRLF headers: %v", err)
 		}
 		written, err := os.ReadFile(filepath.Join(out, "include", "lance", "error.h"))
@@ -1094,7 +1094,7 @@ func TestAcquireLegacySingleHeaderRecordUnchanged(t *testing.T) {
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		t.Fatalf("create output: %v", err)
 	}
-	if err := acquire(pinned, spec, out, root, headerExpectation{}); err != nil {
+	if err := acquire(pinned, spec, out, root, headerExpectation{}, ""); err != nil {
 		t.Fatalf("acquire legacy: %v", err)
 	}
 	record, err := os.ReadFile(filepath.Join(out, recordName))
@@ -1124,7 +1124,7 @@ func TestAcquireLegacySingleHeaderRecordUnchanged(t *testing.T) {
 	if err := os.MkdirAll(matchingOut, 0o755); err != nil {
 		t.Fatalf("create output: %v", err)
 	}
-	if err := acquire(pinned, spec, matchingOut, root, headerExpectation{manifest: matchingManifest, identity: matchingIdentity}); err != nil {
+	if err := acquire(pinned, spec, matchingOut, root, headerExpectation{manifest: matchingManifest, identity: matchingIdentity}, ""); err != nil {
 		t.Fatalf("acquire with a matching supplemental manifest: %v", err)
 	}
 }
