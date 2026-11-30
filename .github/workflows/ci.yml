@@ -99,12 +99,17 @@ jobs:
             echo "bundled public path test did not pass; it must not skip or use another library" >&2
             exit 1
           fi
-          # Pinned from the verified linux-amd64 v0.3.1-preview.5 companion
-          # (lance-c v0.2.1-beta.8).
-          expected_sha256=554f0a13c81257987a4e839163b1e3e676d911e11006df3d7ff8341c0302d42f
+          # Pinned from the verified linux-amd64 v0.3.1 companion (lance-c v0.2.1).
+          expected_sha256=0eaac2591249d1ce0570246fb6fccbe7b6c17d4a6935f92c3223dc5954d33b32
+          expected_bytes=339997464
           cache_file="$cache_dir/lance-go/$expected_sha256/liblance_c.so"
           if [[ ! -f "$cache_file" ]]; then
             echo "bundled library was not extracted to $cache_file" >&2
+            exit 1
+          fi
+          actual_bytes=$(wc -c < "$cache_file")
+          if [[ $actual_bytes -ne $expected_bytes ]]; then
+            echo "bundled library size $actual_bytes does not match $expected_bytes" >&2
             exit 1
           fi
           echo "$expected_sha256  $cache_file" | sha256sum -c -
