@@ -15,8 +15,8 @@ package ffi
 // scripts/build-lance-c.sh a single source of truth.
 const (
 	upstreamRepo                 = "https://github.com/lance-format/lance-c"
-	upstreamRelease              = "v0.2.1-beta.8"
-	upstreamCommit               = "f62bf8b1d3a91ac1e92a7383577206fdada0aeaa"
+	upstreamRelease              = "v0.2.1"
+	upstreamCommit               = "ed4c5bfebe92dfaf34152ee92e811722960a62c6"
 	upstreamHeaderSHA256         = "652d14311b97bfee28adb910a544551ef315d875c8dcaf0ef3c709d26ef728ac"
-	upstreamHeaderIdentitySHA256 = "d380d18495af30061638eaba2809ea8ee2bcdc67864a97dd3072d34177ed30f0"
+	upstreamHeaderIdentitySHA256 = "474dab9e4abe395e6d4212b6222d9e21ecb5a649c2a63db24bd3fb2ec94be953"
 )
