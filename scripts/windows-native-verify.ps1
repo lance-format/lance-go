@@ -14,19 +14,9 @@
 # asset fails the run. -CandidateReleaseDir runs the native checks on the
 # verified SDK output from the manual candidate comparison.
 #
-# PE provenance, export/header agreement, delay-load and import closure, the
-# native C consumer, and the Go lanes all run on the staged DLL. Only after
-# those gates pass does the script evaluate the actual DLL dependency closure.
-# When every dependency is an OS component, it packages the exact tested DLL
-# bytes as an unpublished companion candidate at
-# go.lance.org/liblance/windows-<arch>, verifies that module
-# with the shared verifier, and runs an external-tag roundtrip. A redistributable
-# or unclassified dependency blocks candidate generation explicitly; hosted
-# System32 presence alone is not treated as OS-only availability.
-#
-# The candidate is CI evidence only. This script does not publish a Go module,
-# copy a selector into internal/bundled, add a module requirement, or modify the
-# default bundle.
+# PE headers, import closure, the C consumer, and the Go suites run against
+# the same official DLL. The Go bundle must have an OS-only DLL dependency
+# closure. CI validates the selector against the adopted module separately.
 #
 # -Architecture selects the native target: amd64 (x86_64-pc-windows-msvc) or
 # arm64 (aarch64-pc-windows-msvc). The workflow matrix runs each architecture
@@ -128,10 +118,6 @@ $script:VsHostArch = "n/a"
 $script:VsTargetArch = "n/a"
 $script:PeDebugFacts = "not recorded"
 $script:ProductionEligibility = "not evaluated"
-$script:ProductionCandidate = "not generated"
-$script:RoundtripResult = "not run"
-$script:PayloadSize = "n/a"
-$script:PayloadSha256 = "n/a"
 $script:HostedDependencies = "not evaluated"
 $script:DependencyRecords = @()
 $script:ProductionGateBlocked = $false
@@ -223,9 +209,7 @@ function Write-Summary {
 		"| Bundled dependencies | $script:BundledDependencies |",
 		"| Hosted-only non-OS dependencies | $script:HostedDependencies |",
 		"| Production eligibility | $script:ProductionEligibility |",
-		"| Production candidate | $script:ProductionCandidate |",
-		"| Candidate payload | $(if ($script:PayloadSize -eq "n/a") { "n/a" } else { "$script:PayloadSize bytes (SHA-256 $script:PayloadSha256)" }) |",
-		"| Supplied-library roundtrip | $script:RoundtripResult |",
+
 		"| PE debug/COFF facts | $script:PeDebugFacts |",
 		"| Visual Studio developer shell | $script:VsDeveloperShell |",
 		"| Visual Studio host / target | $script:VsHostArch / $script:VsTargetArch |",
@@ -238,8 +222,8 @@ function Write-Summary {
 		"",
 		"Native input: $script:NativeInput. The acquisition tool verified the archive checksums, the pinned header hash, and the PE machine. The staged DLL preserves the verified bytes.",
 		"The native C consumer and the full Go SDK suites are evidence for the staged DLL. The default-tag suite supplies the DLL through LANCE_LIB_PATH and is not a cold default bundle. These runs do not establish a cold external or public consumer, or a supported distribution.",
-		"A generated Windows companion is an unpublished CI candidate only. No selector is activated, no module requirement is added, and no module is published.",
-		"The single-DLL companion requires an OS-only dependency closure. Direct and delay-load imports are classified by module name. A redistributable or unclassified import blocks the production candidate after native evidence; the result is recorded as BLOCKED, not PASS.",
+		"A generated Windows companion is an unpublished CI artifact. The release PR carries the final selector and module requirements; only the authorized post-merge release operation publishes the module.",
+		"The single-DLL companion requires an OS-only dependency closure. Direct and delay-load imports are classified by module name. A redistributable or unclassified import blocks the release after native evidence; the result is recorded as BLOCKED, not PASS.",
 		"lance-c builds its release DLLs with LANCE_C_CRT_STATIC=ON. The native C consumer is built with '/MT' and rejects redistributable CRT modules before and after native operations, allowing only the exact OS components msvcp_win.dll, msvcrt.dll, and ucrtbase.dll.",
 		"lance_c_version() reports only the binding release, so the DLL cannot prove the commit that built it. The published archive checksum and the pinned header hash are the available identity chain; this workflow never substitutes a source build."
 	)
@@ -682,7 +666,7 @@ function Get-ProductionEligibility {
 }
 
 function Write-ProductionEligibility {
-	param([bool]$Eligible, [string]$CandidateStatus)
+	param([bool]$Eligible)
 	$blocking = @($script:DependencyRecords | Where-Object { $_.Class -notin @("system", "system-apiset") })
 	$lines = @(
 		"native_evidence=PASS",
@@ -704,8 +688,7 @@ function Write-ProductionEligibility {
 		"issue_215=https://github.com/lance-format/lance-c/issues/215",
 		"issue_215_scope=supported Windows deployment contract; downstream eligibility is evaluated from this build",
 		"issue_214=https://github.com/lance-format/lance-c/issues/214",
-		"issue_214_scope=dependency export inventory is distinct from runtime availability",
-		"candidate_status=$CandidateStatus"
+		"issue_214_scope=dependency export inventory is distinct from runtime availability"
 	)
 	$lines | Set-Content -LiteralPath (Join-Path $EvidenceDir "production-eligibility.txt")
 }
@@ -1575,13 +1558,6 @@ try {
 	$env:LANCE_LIB_PATH = $stagedDllPath
 	$goExe = (Get-Command go -ErrorAction Stop).Source
 	$goBin = Split-Path -Parent $goExe
-	$goDownloadLog = Join-Path $EvidenceDir "go-mod-download.log"
-	Push-Location $RepoRoot
-	try {
-		Invoke-Logged -FilePath $goExe -ArgumentList @("mod", "download") -LogPath $goDownloadLog -Label "go mod download"
-	} finally {
-		Pop-Location
-	}
 
 	# Every sentinel below must report a top-level PASS in each full-suite lane.
 	# The first nine were the historical selected gate; the rest cover the native
@@ -1639,9 +1615,7 @@ try {
 	$fullSdkRecords.Add("lane=external-full tags=lance_external_lib cgo=0 gcflags=all=-d=checkptr=1 tests=$($externalFull.Passed) packages=$($externalFull.Packages) skips=0 failures=0")
 	Write-Log "full external-tag SDK suite: PASS ($($externalFull.Passed) top-level tests in $($externalFull.Packages) packages, no skips)"
 
-	# The default tag has no compiled-in Windows selector, so this lane exercises
-	# the loader, cache, and callback paths against the supplied staged DLL. It is
-	# a supplied-library lane, not a cold default bundle.
+	# The absolute LANCE_LIB_PATH exercises the explicit-library path.
 	$defaultFullLog = Join-Path $EvidenceDir "go-test-default-supplied-full.log"
 	$defaultSentinels = @($requiredTests) + @(
 		"TestBundleCacheSharedByProcesses",
@@ -1738,247 +1712,17 @@ try {
 		$blockingText = ($eligibility.Blocking | ForEach-Object { "$($_.Name) ($($_.Class))" }) -join ", "
 		$script:ProductionGateBlocked = $true
 		$script:ProductionEligibility = "BLOCKED: $blockingText"
-		$script:ProductionCandidate = "not generated (dependency eligibility blocked)"
-		Write-ProductionEligibility -Eligible $false -CandidateStatus "not_generated"
+		Write-ProductionEligibility -Eligible $false
 		throw "production companion is not eligible: $blockingText; see production-eligibility.txt and https://github.com/lance-format/lance-c/issues/215"
 	}
 	$script:ProductionEligibility = "PASS: all dependencies are reviewed OS-only components"
-	Write-ProductionEligibility -Eligible $true -CandidateStatus "pending_generation"
-
-	$script:Step = "production-candidate"
-	$modulePath = "go.lance.org/liblance/windows-$Architecture"
-	$candidateRoot = Join-Path $WorkDir "candidate"
-	$candidateOut = Join-Path $candidateRoot "windows-$Architecture"
-	$candidateModule = Join-Path $candidateOut "module"
-	$candidateSelector = Join-Path $candidateOut "selector"
-	$candidateFull = [IO.Path]::GetFullPath($candidateOut)
-	$separator = [IO.Path]::DirectorySeparatorChar
-	$repoBase = ([IO.Path]::GetFullPath($RepoRoot)).TrimEnd([char[]]@('\', '/'))
-	if ($candidateFull.Equals($repoBase, [StringComparison]::OrdinalIgnoreCase) -or $candidateFull.StartsWith($repoBase + $separator, [StringComparison]::OrdinalIgnoreCase)) {
-		throw "production candidate output must be outside the checkout: $candidateFull"
-	}
-	foreach ($cachePath in @($goEnv.GOMODCACHE, $goEnv.GOCACHE)) {
-		if ([string]::IsNullOrWhiteSpace($cachePath)) {
-			continue
-		}
-		$cacheBase = ([IO.Path]::GetFullPath($cachePath)).TrimEnd([char[]]@('\', '/'))
-		if ($candidateFull.Equals($cacheBase, [StringComparison]::OrdinalIgnoreCase) -or $candidateFull.StartsWith($cacheBase + $separator, [StringComparison]::OrdinalIgnoreCase)) {
-			throw "production candidate output must be outside Go caches: $candidateFull is under $cacheBase"
-		}
-	}
-	if (Test-Path -LiteralPath $candidateRoot) {
-		Remove-Item -LiteralPath $candidateRoot -Recurse -Force
-	}
-	New-Item -ItemType Directory -Force -Path $candidateRoot | Out-Null
-
-	$rootGoMod = Join-Path $RepoRoot "go.mod"
-	$rootGoSum = Join-Path $RepoRoot "go.sum"
-	$rootGoModSha = (Get-FileHash -LiteralPath $rootGoMod -Algorithm SHA256).Hash.ToLowerInvariant()
-	$rootGoSumSha = (Get-FileHash -LiteralPath $rootGoSum -Algorithm SHA256).Hash.ToLowerInvariant()
-	$guardStatus = @(Invoke-Capture -FilePath "git" -ArgumentList @("-C", $RepoRoot, "status", "--porcelain", "--untracked-files=all", "--", "go.mod", "go.sum", "internal/bundled") -Label "git status guarded paths") -join "`n"
-	if (-not [string]::IsNullOrWhiteSpace($guardStatus)) {
-		throw "guarded paths are already dirty before packaging: $guardStatus"
-	}
-
-	$generatorLog = Join-Path $EvidenceDir "production-generator.log"
-	Push-Location $RepoRoot
-	try {
-		Invoke-Logged -FilePath "go" -ArgumentList @(
-			"-C", "internal/tools", "run", "./sync-lance-c-gen",
-			"-library", $stagedDll,
-			"-header", $stagedHeader,
-			"-target", "windows/$Architecture",
-			"-out", $candidateOut,
-			"-module-path", $modulePath,
-			"-selector-package", "bundled",
-			"-upstream-repo", $upstreamRepo,
-			"-upstream-commit", $sourceCommit,
-			"-header-sha256", $headerSha
-		) -LogPath $generatorLog -Label "generate Windows production companion"
-	} finally {
-		Pop-Location
-	}
-
-	if (-not (Test-Path -LiteralPath (Join-Path $candidateModule "go.mod") -PathType Leaf)) {
-		throw "generator did not produce $candidateModule\go.mod"
-	}
-	$script:ProductionCandidate = "generated, verification pending (unpublished)"
-	$moduleNames = @(Get-ChildItem -LiteralPath $candidateModule -File -Force | ForEach-Object { $_.Name })
-	$expectedModuleNames = @("artifact.go", "go.mod", "lance_c.dll.zst")
-	$missingModuleNames = @($expectedModuleNames | Where-Object { $moduleNames -notcontains $_ })
-	$unexpectedModuleNames = @($moduleNames | Where-Object { $_ -notin @("artifact.go", "go.mod", "lance_c.dll.zst", "LICENSE") })
-	if ($missingModuleNames.Count -gt 0) {
-		throw "generated module is missing: $($missingModuleNames -join ', ')"
-	}
-	if ($unexpectedModuleNames.Count -gt 0) {
-		throw "generated module contains unexpected files: $($unexpectedModuleNames -join ', ')"
-	}
-	$selectorName = "lance_bundle_windows_$Architecture.go"
-	$selectorFiles = @(Get-ChildItem -LiteralPath $candidateSelector -File -Force)
-	if ($selectorFiles.Count -ne 1 -or $selectorFiles[0].Name -ne $selectorName) {
-		throw "generated selector must be exactly $selectorName, found: $($selectorFiles.Name -join ', ')"
-	}
-	$selectorText = Get-Content -Raw -LiteralPath $selectorFiles[0].FullName
-	$expectedBuildTag = "//go:build !lance_external_lib && windows && $Architecture"
-	if (-not $selectorText.Contains($expectedBuildTag)) {
-		throw "generated selector is missing build tag: $expectedBuildTag"
-	}
-	if (-not $selectorText.Contains('"' + $modulePath + '"')) {
-		throw "generated selector does not reference module $modulePath"
-	}
-	$forbidden = @(Get-ChildItem -LiteralPath $candidateOut -Recurse -File -Force | Where-Object { $_.Extension -in @(".dll", ".pdb", ".lib", ".exp") })
-	if ($forbidden.Count -gt 0) {
-		throw "candidate contains native binary side files that do not belong in a data-only module: $($forbidden.FullName -join ', ')"
-	}
-
-	$payloadFile = Join-Path $candidateModule "lance_c.dll.zst"
-	$payloadBytes = (Get-Item -LiteralPath $payloadFile).Length
-	$payloadSha = (Get-FileHash -LiteralPath $payloadFile -Algorithm SHA256).Hash.ToLowerInvariant()
-	$script:PayloadSize = $payloadBytes
-	$script:PayloadSha256 = $payloadSha
-	$maxOrdinaryBlobBytes = 104857600
-	if ($payloadBytes -gt $maxOrdinaryBlobBytes) {
-		$script:ProductionGateBlocked = $true
-		$script:ProductionCandidate = "BLOCKED: compressed payload $payloadBytes bytes exceeds ordinary GitHub blob limit ($maxOrdinaryBlobBytes bytes); no chunking introduced"
-		Write-ProductionEligibility -Eligible $true -CandidateStatus "blocked_size"
-		$sizeLines = @(
-			"candidate_status=blocked_size",
-			"payload_bytes=$payloadBytes",
-			"payload_sha256=$payloadSha",
-			"ordinary_blob_limit_bytes=$maxOrdinaryBlobBytes",
-			"chunking_introduced=false",
-			"candidate_accepted_for_publication=false"
-		)
-		$sizeLines | Set-Content -LiteralPath (Join-Path $candidateOut "size-gate.txt")
-		$sizeLines | Set-Content -LiteralPath (Join-Path $EvidenceDir "production-size-gate.txt")
-		throw "production candidate blocked: compressed payload $payloadBytes bytes exceeds ordinary GitHub blob limit $maxOrdinaryBlobBytes bytes; no chunking introduced"
-	}
-
-	$script:Step = "production-verifier"
-	$verifierLog = Join-Path $EvidenceDir "production-verifier.log"
-	Push-Location $RepoRoot
-	try {
-		Invoke-Logged -FilePath "go" -ArgumentList @(
-			"-C", "internal/tools", "run", "./verify-lance-c-artifact",
-			"-module", $candidateModule,
-			"-library", $stagedDll,
-			"-pin", (Join-Path $RepoRoot "internal\ffi\upstream.go"),
-			"-target", "windows/$Architecture",
-			"-module-path", $modulePath
-		) -LogPath $verifierLog -Label "verify Windows production companion"
-	} finally {
-		Pop-Location
-	}
-	$verifyValues = @{}
-	foreach ($line in Get-Content -LiteralPath $verifierLog) {
-		if ($line -match "^([a-z0-9_]+)=(.*)$") {
-			$verifyValues[$Matches[1]] = $Matches[2]
-		}
-	}
-	$requiredVerifierKeys = @(
-		"artifact_verification", "target", "module_path", "library_bytes", "library_sha256",
-		"payload", "payload_bytes", "payload_sha256", "decompressed_bytes", "decompressed_sha256",
-		"byte_equality", "upstream_repo", "upstream_commit", "header_sha256"
-	)
-	foreach ($key in $requiredVerifierKeys) {
-		if (-not $verifyValues.ContainsKey($key)) {
-			throw "production verifier output is missing $key; see $verifierLog"
-		}
-	}
-	if ($verifyValues["artifact_verification"] -ne "ok") { throw "production verifier did not report artifact_verification=ok" }
-	if ($verifyValues["target"] -ne "windows/$Architecture") { throw "production verifier target is $($verifyValues['target']), want windows/$Architecture" }
-	if ($verifyValues["module_path"] -ne $modulePath) { throw "production verifier module_path is $($verifyValues['module_path']), want $modulePath" }
-	if ($verifyValues["library_sha256"] -ne $script:DllSha256) { throw "production verifier library sha does not match the staged DLL" }
-	if ([int64]$verifyValues["library_bytes"] -ne [int64]$script:DllSize) { throw "production verifier library size does not match the staged DLL" }
-	if ($verifyValues["payload_sha256"] -ne $payloadSha -or $verifyValues["decompressed_sha256"] -ne $script:DllSha256) { throw "production verifier payload/decompressed sha does not match" }
-	if ([int64]$verifyValues["payload_bytes"] -ne [int64]$payloadBytes -or [int64]$verifyValues["decompressed_bytes"] -ne [int64]$script:DllSize) { throw "production verifier payload/decompressed size does not match" }
-	if ($verifyValues["byte_equality"] -ne "identical") { throw "production verifier did not prove byte equality between payload and staged DLL" }
-	if ($verifyValues["upstream_repo"] -ne $upstreamRepo) { throw "production verifier upstream_repo is $($verifyValues['upstream_repo']), want $upstreamRepo" }
-	if ($verifyValues["upstream_commit"] -ne $sourceCommit) { throw "production verifier upstream_commit is $($verifyValues['upstream_commit']), want $sourceCommit" }
-	if ($verifyValues["header_sha256"] -ne $headerSha) { throw "production verifier header sha is $($verifyValues['header_sha256']), want $headerSha" }
-	$verifiedPayload = $verifyValues["payload"]
-	if (-not [IO.Path]::IsPathRooted($verifiedPayload)) {
-		$verifiedPayload = Join-Path $candidateModule $verifiedPayload
-	}
-	if ((Get-FileHash -LiteralPath $verifiedPayload -Algorithm SHA256).Hash.ToLowerInvariant() -ne $payloadSha) { throw "verified payload file hash changed: $verifiedPayload" }
-
-	$script:Step = "supplied-library-roundtrip"
-	$script:ProductionCandidate = "verified, supplied-library roundtrip pending (unpublished)"
-	$roundtripLog = Join-Path $EvidenceDir "roundtrip.log"
-	$oldPath = $env:PATH
-	$oldLibPath = $env:LANCE_LIB_PATH
-	try {
-		$env:LANCE_LIB_PATH = $stagedDllPath
-		$env:PATH = "$runtimeDir;$system32;$env:SystemRoot;$goBin"
-		Push-Location $RepoRoot
-		try {
-			Invoke-Logged -FilePath $goExe -ArgumentList @("run", "-tags", "lance_external_lib", "./examples/roundtrip") -LogPath $roundtripLog -Label "supplied-library roundtrip"
-		} finally {
-			Pop-Location
-		}
-	} finally {
-		$env:PATH = $oldPath
-		$env:LANCE_LIB_PATH = $oldLibPath
-	}
-	$roundtripText = Get-Content -Raw -LiteralPath $roundtripLog
-	$expectedRoundtrip = "Created, reopened and scanned 3 rows: [10 20 30]"
-	if ($roundtripText -notmatch [regex]::Escape($expectedRoundtrip)) {
-		throw "supplied-library roundtrip did not print: $expectedRoundtrip"
-	}
-	$script:RoundtripResult = "PASS (supplied staged DLL, external tag; not cold default, cold external, or public)"
-
-	$script:Step = "candidate-acceptance"
-	$script:ProductionCandidate = "verified with roundtrip, acceptance pending (unpublished)"
-	$finalDllSha = (Get-FileHash -LiteralPath $stagedDll -Algorithm SHA256).Hash.ToLowerInvariant()
-	$finalDllSize = (Get-Item -LiteralPath $stagedDll).Length
-	$finalHeaderSha = (Get-FileHash -LiteralPath $stagedHeader -Algorithm SHA256).Hash.ToLowerInvariant()
-	$finalGoModSha = (Get-FileHash -LiteralPath $rootGoMod -Algorithm SHA256).Hash.ToLowerInvariant()
-	$finalGoSumSha = (Get-FileHash -LiteralPath $rootGoSum -Algorithm SHA256).Hash.ToLowerInvariant()
-	if ($finalDllSha -ne $script:DllSha256 -or [int64]$finalDllSize -ne [int64]$script:DllSize) { throw "staged DLL bytes changed during candidate generation" }
-	if ($finalHeaderSha -ne $headerSha) { throw "staged header bytes changed during candidate generation" }
-	if ($finalGoModSha -ne $rootGoModSha -or $finalGoSumSha -ne $rootGoSumSha) { throw "root go.mod/go.sum changed during candidate generation" }
-	$guardStatusAfter = @(Invoke-Capture -FilePath "git" -ArgumentList @("-C", $RepoRoot, "status", "--porcelain", "--untracked-files=all", "--", "go.mod", "go.sum", "internal/bundled") -Label "git status guarded paths after packaging") -join "`n"
-	if (-not [string]::IsNullOrWhiteSpace($guardStatusAfter)) {
-		throw "go.mod/go.sum/internal/bundled changed during candidate generation: $guardStatusAfter"
-	}
-
-	$candidateManifest = @(
-		"candidate=windows-$Architecture",
-		"candidate_status=verified-unpublished",
-		"native_evidence=PASS",
-		"dependency_eligibility=PASS",
-		"module_path=$modulePath",
-		"target=windows/$Architecture",
-		"library_sha256=$script:DllSha256",
-		"library_bytes=$script:DllSize",
-		"native_archive_sha256=$($script:ArchiveSha256)",
-		"direct_and_delay_import_closure=$script:CrtImportClosure",
-		"loaded_module_crt_guard=PASS ($script:CrtLoadedModules)",
-		"payload_sha256=$payloadSha",
-		"payload_bytes=$payloadBytes",
-		"decompressed_sha256=$script:DllSha256",
-		"decompressed_bytes=$script:DllSize",
-		"verifier=ok",
-		"roundtrip=supplied-library PASS",
-		"selector_activated=false",
-		"module_requirement_added=false",
-		"publication_attempted=false",
-		"cold_default_consumer=not_run",
-		"cold_external_consumer=not_run",
-		"public_consumer=not_run",
-		"public_module=not_published",
-		"supported_distribution=not_claimed"
-	)
-	$candidateManifest | Set-Content -LiteralPath (Join-Path $candidateOut "candidate-manifest.txt")
-	$candidateManifest | Set-Content -LiteralPath (Join-Path $EvidenceDir "production-candidate.txt")
-	$script:ProductionCandidate = "verified-unpublished: $modulePath (selector not activated)"
-	Write-ProductionEligibility -Eligible $true -CandidateStatus "verified_unpublished"
+	Write-ProductionEligibility -Eligible $true
 
 	$script:Step = "complete"
-	Set-Status "PASS" "all native Windows $Architecture checks passed; production candidate verified but unpublished"
+	Set-Status "PASS" "all native Windows $Architecture checks passed"
 	Write-Summary
 	Stop-ScriptTranscript
-	Write-Log "PASS: native evidence and verified unpublished Windows production candidate; no publication or selector activation"
+	Write-Log "PASS: native Windows tests and OS-only dependency closure"
 	exit 0
 } catch {
 	$script:ExitCode = 1
@@ -2001,16 +1745,7 @@ try {
 	}
 	$script:Status = "FAIL"
 	Write-Log "FAILED at $script:Step`: $message"
-	if ($script:ProductionEligibility -like "PASS:*") {
-		if ($script:ProductionCandidate -notlike "verified-unpublished*") {
-			$script:ProductionCandidate = "failed before acceptance (unpublished)"
-		}
-		try {
-			Write-ProductionEligibility -Eligible $true -CandidateStatus "failed"
-		} catch {
-			Write-Host "warning: could not update production eligibility after failure: $($_.Exception.Message)"
-		}
-	}
+
 	try {
 		Set-Status "FAIL" "$script:Step`: $message"
 	} catch {

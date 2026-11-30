@@ -2,9 +2,6 @@ name: CI
 
 on:
   pull_request:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -16,10 +13,143 @@ concurrency:
 
 env:
   GOTOOLCHAIN: local
+  GOWORK: 'off'
 
 jobs:
+  release-inputs:
+    name: Release inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      origin_artifact: ${{ steps.upload-origin.outputs.artifact-id }}
+    steps:
+      - name: Check out the PR merge tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Read release descriptor
+        id: release
+        run: python3 scripts/go-module-origin/release.py inputs >> "$GITHUB_OUTPUT"
+
+      - name: Set up the packaging toolchain
+        if: steps.release.outputs.origin_version != ''
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build the final companion modules
+        if: steps.release.outputs.origin_version != ''
+        env:
+          VERSION: ${{ steps.release.outputs.origin_version }}
+          RELEASE_TIME: ${{ steps.release.outputs.origin_time }}
+          OUT_DIR: ${{ runner.temp }}/origin
+          ARCHIVES_OUT: ${{ runner.temp }}/native-inputs
+        run: scripts/build-go-module-origin.sh
+
+      - name: Resolve the final Go module pins
+        if: steps.release.outputs.origin_version != ''
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          GOMODCACHE: ${{ runner.temp }}/release-module-cache
+          GOPROXY: file://${{ runner.temp }}/origin/modules,https://proxy.golang.org
+          GONOSUMDB: go.lance.org/liblance/*
+        run: python3 scripts/go-module-origin/release.py companions "$RELEASE_TAG" --origin "$RUNNER_TEMP/origin"
+
+      - name: Upload the tested companion bytes
+        if: steps.release.outputs.origin_version != ''
+        id: upload-origin
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-module-origin
+          path: ${{ runner.temp }}/origin
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+
+      - name: Retain the acquired linux-amd64 archive for native CI
+        if: steps.release.outputs.origin_version != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: c-archive-linux-amd64
+          path: ${{ runner.temp }}/native-inputs/linux-amd64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+
+      - name: Retain the acquired linux-arm64 archive for native CI
+        if: steps.release.outputs.origin_version != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: c-archive-linux-arm64
+          path: ${{ runner.temp }}/native-inputs/linux-arm64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+
+      - name: Retain the acquired darwin-arm64 archive for native CI
+        if: steps.release.outputs.origin_version != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: c-archive-darwin-arm64
+          path: ${{ runner.temp }}/native-inputs/darwin-arm64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+
+      - name: Retain the acquired windows-amd64 archive for native CI
+        if: steps.release.outputs.origin_version != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: c-archive-windows-amd64
+          path: ${{ runner.temp }}/native-inputs/windows-amd64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+
+      - name: Retain the acquired windows-arm64 archive for native CI
+        if: steps.release.outputs.origin_version != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: c-archive-windows-arm64
+          path: ${{ runner.temp }}/native-inputs/windows-arm64
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+
+      - name: Bind the release PR to the tested Git tree
+        if: github.event_name == 'pull_request' && steps.release.outputs.tag != ''
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ORIGIN_ARTIFACT: ${{ steps.upload-origin.outputs.artifact-id }}
+        run: |
+          jq -n --arg pr "$PR" --arg head "$PR_HEAD" --arg tree "$(git rev-parse HEAD^{tree})" \
+            --arg origin_artifact "$ORIGIN_ARTIFACT" '{pr: $pr, head: $head, tree: $tree, origin_artifact: $origin_artifact}' \
+            > "$RUNNER_TEMP/source.json"
+
+      - name: Retain the tested source identity
+        if: github.event_name == 'pull_request' && steps.release.outputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-source
+          path: ${{ runner.temp }}/source.json
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
   go:
     name: Go ${{ matrix.go-version }}
+    needs: release-inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -36,9 +166,16 @@ jobs:
         with:
           persist-credentials: false
 
+
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ needs.release-inputs.outputs.origin_artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          cache: ${{ needs.release-inputs.outputs.origin_artifact == '' }}
           go-version: ${{ matrix.go-version }}
           cache-dependency-path: |
             go.sum
@@ -83,59 +220,9 @@ jobs:
           go test -tags lance_external_lib ./... -count=1
           go -C internal/tools test ./... -count=1
 
-      - name: Test public-consumer harness
-        run: |
-          set -euo pipefail
-          python3 -B scripts/public-consumer/verify_test.py -v
-
-      - name: Test bundled linux/amd64 public path
-        run: |
-          set -euo pipefail
-          cache_dir="$(mktemp -d)"
-          log="$RUNNER_TEMP/bundled-public-path.log"
-          env -u LANCE_LIB_PATH XDG_CACHE_HOME="$cache_dir" \
-            go test . -count=1 -run '^TestCreateReopenMetadataAndScan$' -v 2>&1 | tee "$log"
-          if ! grep -Fq -- '--- PASS: TestCreateReopenMetadataAndScan' "$log"; then
-            echo "bundled public path test did not pass; it must not skip or use another library" >&2
-            exit 1
-          fi
-          # Pinned from the verified linux-amd64 v0.3.1 companion (lance-c v0.2.1).
-          expected_sha256=0eaac2591249d1ce0570246fb6fccbe7b6c17d4a6935f92c3223dc5954d33b32
-          expected_bytes=339997464
-          cache_file="$cache_dir/lance-go/$expected_sha256/liblance_c.so"
-          if [[ ! -f "$cache_file" ]]; then
-            echo "bundled library was not extracted to $cache_file" >&2
-            exit 1
-          fi
-          actual_bytes=$(wc -c < "$cache_file")
-          if [[ $actual_bytes -ne $expected_bytes ]]; then
-            echo "bundled library size $actual_bytes does not match $expected_bytes" >&2
-            exit 1
-          fi
-          echo "$expected_sha256  $cache_file" | sha256sum -c -
-
-      - name: Verify local quickstart and read-only deployment
-        if: matrix.go-version == '1.26.x'
-        env:
-          LANCE_GO_QUICKSTART_SOURCE_DIR: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          ./scripts/verify-quickstart.sh
-
-      - name: Test default-bundle RTree and raw Blob v2 from the checkout
-        if: matrix.go-version == '1.26.x'
-        run: |
-          set -euo pipefail
-          cache_dir="$(mktemp -d)"
-          log="$RUNNER_TEMP/default-bundle-regressions.log"
-          env -u LANCE_LIB_PATH XDG_CACHE_HOME="$cache_dir" CGO_ENABLED=0 \
-            go test -tags lance_rtree_native -run '^(TestRTree|TestRawBlobV2)' -count=1 -p 1 -v . ./file 2>&1 | tee "$log"
-          grep -Fq -- '--- PASS: TestRTreeScalarIndexGeometryQueriesAndLifecycle' "$log"
-          grep -Fq -- '--- PASS: TestRawBlobV2ReleasedFixtureSchemaAndValues' "$log"
-          grep -Fq -- '--- PASS: TestRawBlobV2StreamOutlivesReader' "$log"
-
   native:
     name: Native Linux amd64
+    needs: release-inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -146,14 +233,31 @@ jobs:
         with:
           persist-credentials: false
 
+
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ needs.release-inputs.outputs.origin_artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          cache: ${{ needs.release-inputs.outputs.origin_artifact == '' }}
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
+      - name: Reuse the acquired C archive when releasing
+        if: needs.release-inputs.outputs.origin_artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: c-archive-linux-amd64
+          path: ${{ runner.temp }}/release-native
+
       - name: Acquire pinned lance-c release
         id: lance-c
+        env:
+          LANCE_C_REQUIRE_COMPANION: ${{ needs.release-inputs.outputs.tag != '' }}
+          LANCE_C_ARCHIVE_DIR: ${{ needs.release-inputs.outputs.origin_artifact != '' && format('{0}/release-native', runner.temp) || '' }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/lance-c-release"
@@ -177,12 +281,19 @@ jobs:
           set -euo pipefail
           go -C internal/tools run ./check-abi-symbols
 
+      - name: Check ELF identity and dependencies
+        env:
+          LIBRARY: ${{ steps.lance-c.outputs.path }}
+        run: |
+          header=$(sed -n 's/^header=//p' "$RUNNER_TEMP/lance-c-release/acquisition.txt")
+          scripts/check-native-library.sh --library "$LIBRARY" --header "$header" --target linux/amd64
+
       - name: Test against published library
         env:
           LANCE_LIB_PATH: ${{ steps.lance-c.outputs.path }}
         run: |
           set -euo pipefail
-          go test ./... -count=1 -v 2>&1 | tee "$RUNNER_TEMP/native-tests.log"
+          go test -tags lance_external_lib ./... -count=1 -v 2>&1 | tee "$RUNNER_TEMP/native-tests.log"
           for test in \
             TestLoadRealLibrary \
             TestLoadConcurrentSingleInstance \
@@ -221,7 +332,7 @@ jobs:
 
   native-race:
     name: Native race (CGO 1)
-    needs: native
+    needs: [release-inputs, native]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -232,9 +343,16 @@ jobs:
         with:
           persist-credentials: false
 
+
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ needs.release-inputs.outputs.origin_artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          cache: ${{ needs.release-inputs.outputs.origin_artifact == '' }}
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
@@ -292,8 +410,36 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  unix-native:
+    needs: release-inputs
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/unix-native.yml
+    with:
+      origin-artifact: ${{ needs.release-inputs.outputs.origin_artifact }}
+      release-tag: ${{ needs.release-inputs.outputs.tag }}
+      sdk-ci: true
+
+  windows-native:
+    needs: release-inputs
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/windows-native.yml
+    with:
+      origin-artifact: ${{ needs.release-inputs.outputs.origin_artifact }}
+      release-tag: ${{ needs.release-inputs.outputs.tag }}
+
+  windows:
+    needs: release-inputs
+    uses: ./.github/workflows/windows.yml
+    with:
+      origin-artifact: ${{ needs.release-inputs.outputs.origin_artifact }}
+
   cross:
     name: Cross ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: release-inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -312,9 +458,16 @@ jobs:
         with:
           persist-credentials: false
 
+
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ needs.release-inputs.outputs.origin_artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          cache: ${{ needs.release-inputs.outputs.origin_artifact == '' }}
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
@@ -330,6 +483,7 @@ jobs:
 
   lint:
     name: Lint
+    needs: release-inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -340,9 +494,16 @@ jobs:
         with:
           persist-credentials: false
 
+
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ needs.release-inputs.outputs.origin_artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          cache: ${{ needs.release-inputs.outputs.origin_artifact == '' }}
           go-version: stable
           cache-dependency-path: go.sum
 
@@ -369,6 +530,7 @@ jobs:
 
   govulncheck:
     name: Vulnerability scan (Go ${{ matrix.go-version }})
+    needs: release-inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -387,9 +549,16 @@ jobs:
         with:
           persist-credentials: false
 
+
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ needs.release-inputs.outputs.origin_artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          cache: ${{ needs.release-inputs.outputs.origin_artifact == '' }}
           go-version: ${{ matrix.go-version }}
           cache-dependency-path: go.sum
 
@@ -416,11 +585,7 @@ jobs:
 
   apidiff:
     name: API compatibility
-    # Run on pull requests and manual dispatch. A minor-release line may carry
-    # reviewed, intentional deltas from the previous stable tag; the report is
-    # checked against its migration notes, and a push to main must not fail on
-    # those approved deltas before the new tag exists.
-    if: github.event_name != 'push'
+    needs: release-inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -433,9 +598,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ needs.release-inputs.outputs.origin_artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
+          cache: ${{ needs.release-inputs.outputs.origin_artifact == '' }}
           go-version: stable
           cache-dependency-path: go.sum
 

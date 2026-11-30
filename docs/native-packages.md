@@ -16,10 +16,9 @@ sizes and SHA-256 values, the native repository and commit, and the canonical
 header hash; the payload decompresses byte-for-byte to the shared library in the
 matching official `lance-c` release archive.
 
-The modules are served as ordinary Go proxy objects from a static origin, not
-published as Git tags, and the root module requires each of them. A published
-version is immutable: never replace the bytes behind a version, and never point
-a selector or requirement at a candidate that is not yet public.
+The modules are served as ordinary Go proxy objects from a static origin. The
+root module requires all five, and each published version is immutable. A
+release PR can resolve new versions through a file proxy until publication.
 
 | Target | Module | Library |
 | --- | --- | --- |
@@ -36,8 +35,8 @@ a selector or requirement at a candidate that is not yet public.
   [`internal/ffi/upstream.go`](https://github.com/lance-format/lance-go/blob/main/internal/ffi/upstream.go).
 - Payload and library sizes, SHA-256 values, commit and header: the generated
   `artifact.go` in each companion module.
-- Publication identity (version/time, source commit, workflow runs, candidate
-  hashes, module h1 values, manifest SHA-256):
+- Publication inputs and Go checksums: `releases/<root-tag>.json` and `go.sum`.
+  Older publications keep their records in
   `scripts/go-module-origin/<artifact-version>.identity.json`.
 - Published chain and evidence: the immutable GitHub release notes and the
   tag-pinned `CHANGELOG.md`.
@@ -70,10 +69,9 @@ bytes match the official release archive:
   the sorted manifest against an independent composite identity. The record
   keeps `header=` for file consumers and adds `abi_header=` for the ABI
   checker; `scripts/abi-checker-input.sh` selects the directory for split
-  layouts and the validated file for legacy layouts. A release archive and a
-  replacement checksum cannot change the bytes CI tests without failing that
-  comparison. The check reports itself as inactive while a new pin has no
-  republished module yet.
+  layouts and the validated file for legacy layouts. Release CI requires the
+  acquired library to match the final selected Go companion. Initial module
+  generation can acquire the official archive before the companion exists.
 - `scripts/check-native-library.sh` validates the acquired library against the
   pinned header, object format and architecture, dependency closure, libc or
   macOS deployment floor, and every symbol the Go bindings bind.
@@ -105,44 +103,23 @@ lane rejects `vcruntime*`, `msvcp<digit>*`, `concrt*`, `mfc*`, `vcomp*` and
 
 ## Validation lanes
 
-Exact-head CI and the native workflows accept the bytes a release will ship;
-the public-consumer lanes accept the published modules.
+The release PR tests its final companion requirements and checksums at their
+production paths. Newly generated modules resolve through an in-run file proxy.
+Other dependencies use the ordinary Go proxy and checksum database.
 
-- `.github/workflows/ci.yml` runs the Go suite against the bundled
-  `linux/amd64` module with no `LANCE_LIB_PATH`, requires the native test to pass
-  rather than skip, checks the cache entry's SHA-256, runs the RTree and raw
-  Blob v2 regressions from the checkout, and reruns the suite against the
-  acquired release library with the race detector. A cross-build matrix compiles
-  Linux amd64/arm64 and macOS arm64 but does not run them.
-- `.github/workflows/unix-native.yml` acquires the official archive for
-  `linux/amd64`, `linux/arm64` and `darwin/arm64` on native runners, runs the
-  header/ABI/export/dependency checks, and runs the default, external and
-  race/checkptr test passes plus an external roundtrip against those exact
-  bytes. It then stages an unpublished candidate module and verifies its
-  payload, and asserts that the checkout is unchanged, so the lane cannot
-  activate a selector.
-- `.github/workflows/windows-native.yml` does the same for `windows/amd64` and
-  `windows/arm64`: PE identity, header and export agreement, the actual
-  dependency closure, a native C consumer, the full SDK suite on the default and
-  external tags, and a `CGO 1` race lane on amd64. Windows arm64 has no
-  supported Go race build, which is recorded as unsupported rather than skipped.
-- `.github/workflows/unix-public-consumers.yml` and
-  `.github/workflows/windows-public-consumers.yml` resolve one exact official
-  release tag through the public proxy and checksum database, then build and run
-  default, namespace-only and external consumers on all five targets with cold
-  module, build and loader caches. They verify the root archive against the
-  checked-out tree, the selected module and payload, the extracted library
-  identity and the roundtrip output, and run the default-bundle RTree and raw
-  Blob v2 regressions. They run on a root `v*` tag or by dispatch naming that
-  tag; a SHA or pseudo-version is rejected.
-- `.github/workflows/go-module-origin-checks.yml` runs the origin generator unit
-  tests, shell and Python syntax checks, and a mock publisher test. It does not
-  reach the origin.
+- The SDK CI tests the supported Go versions, runs the API comparison and cross
+  builds, and runs the acquired Linux amd64 library under Go's race detector.
+- The native Unix and Windows jobs exercise the bundle, the namespace package,
+  RTree queries and historical raw Blob v2 fixtures on each supported target.
+  They check the pinned C ABI and the platform dependency rules. Windows also
+  runs the MSVC consumer and checks its loaded CRT libraries. The native race
+  checks run on targets supported by the Go race detector.
+- The authorized release operation publishes the PR's tested companion ZIPs
+  and checks public Go registry resolution for the exact root, `@latest` and
+  the five companions. It runs the bundled quickstart once from the exact
+  published root on Linux amd64.
 
-A build or test success is not acceptance, cross-compilation is not runtime
-coverage, a native runtime check is not a public archive check, and a candidate
-module is not a published one. Record each state separately for the exact
-release candidate.
+See [RELEASING.md](../RELEASING.md) for the release steps and retry behavior.
 
 ## Loading and cache
 

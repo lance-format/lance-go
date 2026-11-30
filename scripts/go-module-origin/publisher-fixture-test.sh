@@ -50,13 +50,33 @@ manifest = {
 (origin / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 
-python3 "$repo_root/scripts/go-module-origin/mock-s3.py" --root "$work/store" --port 18791 --log "$log" > "$work/server.log" 2>&1 &
+python3 "$repo_root/scripts/go-module-origin/mock-s3.py" --root "$work/store" --port 0 --log "$log" > "$work/server.log" 2>&1 &
 server_pid=$!
-sleep 1
+for attempt in {1..50}; do
+    [[ -s $work/server.log ]] && break
+    kill -0 "$server_pid"
+    sleep 0.1
+done
+IFS= read -r port < "$work/server.log"
+[[ $port =~ ^[0-9]+$ ]]
 export AWS_NO_SIGN_REQUEST=1 AWS_DEFAULT_REGION=auto AWS_EC2_METADATA_DISABLED=true
-publish=( "$repo_root/scripts/publish-go-module-origin.sh" --bucket test-bucket --endpoint http://127.0.0.1:18791 )
+publish=( "$repo_root/scripts/publish-go-module-origin.sh" --bucket test-bucket --endpoint "http://127.0.0.1:$port" )
+
+# Fail after the .info write and before changing discovery or the version list.
+# A retry must reuse .info and finish only the incomplete publication.
+mod_key="${list_key%list}v0.0.1.mod"
+mkdir -p "$work/store/$(dirname "$mod_key")"
+printf 'conflict\n' > "$work/store/$mod_key"
+if "${publish[@]}" --manifest "$origin/manifest.json" > "$work/partial.log" 2>&1; then
+    echo "publisher accepted conflicting bytes" >&2
+    exit 1
+fi
+grep -F "immutable object conflict: $mod_key" "$work/partial.log" >/dev/null
+[[ $(grep -c '^PUT ' "$log") -eq 1 && ! -e $work/store/$list_key ]]
+rm "$work/store/$mod_key"
 
 "${publish[@]}" --manifest "$origin/manifest.json" > "$work/first.log" 2>&1
+grep -F "unchanged ${list_key%list}v0.0.1.info" "$work/first.log" >/dev/null
 grep -F 'publication verified' "$work/first.log" >/dev/null
 first=$(grep -c '^PUT ' "$log")
 [[ $first -eq 4 ]] || { echo "first PUT count $first, want 4" >&2; exit 1; }

@@ -1,21 +1,19 @@
 name: Windows
 
 on:
-  pull_request:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      origin-artifact:
+        description: Staged module origin for the release PR
+        type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   GOTOOLCHAIN: local
+  GOWORK: 'off'
 
 jobs:
   test:
@@ -36,23 +34,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ inputs.origin-artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ matrix.go-version }}
+          cache: ${{ inputs.origin-artifact == '' }}
           cache-dependency-path: go.sum
 
       - name: Record target
         shell: bash
         run: go env GOOS GOARCH GOVERSION
-
-      - name: Check module consistency
-        if: matrix.go-version == '1.26.x'
-        shell: bash
-        run: |
-          set -euo pipefail
-          go mod tidy -diff
-          go mod verify
 
       - name: Test default build
         shell: bash
@@ -76,10 +72,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Use the staged Go proxy when releasing
+        uses: ./.github/actions/release-modules
+        with:
+          origin-artifact: ${{ inputs.origin-artifact }}
+
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+          cache: ${{ inputs.origin-artifact == '' }}
           cache-dependency-path: go.sum
 
       - name: Record target

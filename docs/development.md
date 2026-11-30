@@ -108,8 +108,11 @@ through `internal/tools/fetch-lance-c-release`. Historical pins default to
 `upstreamArchiveFormat = "tar.zst"` selects the full `.tar.zst` and requires
 both `.sha256` and `.sha512` sidecars. The tool verifies the sidecars before
 extracting the library and headers and checking their identities. It also compares the acquired library with the
-`UncompressedSHA256` that the adopted artifact module declares; after a pin bump
-that check stays inactive until the new modules are published. Build from source
+`UncompressedSHA256` that the adopted artifact module declares. Ordinary local
+acquisition may skip that comparison until the matching module is resolvable;
+release CI sets `LANCE_C_REQUIRE_COMPANION` for a release tag, so the final
+companion and selector must resolve and match before the release PR can merge.
+Build from source
 when you are changing `lance-c`, or when the pin has no matching release
 archive.
 
@@ -267,18 +270,13 @@ go test ./namespace -run '^$' -fuzz '^FuzzNullableModelRoundTrip$' -fuzztime=30s
 The fuzz parameters only select supported model shapes and values, so the target
 checks valid serialization behavior rather than parser hardening.
 
-On Windows, the same package tests run with `CGO_ENABLED=0`; set
-`LANCE_LIB_PATH` to a real `lance_c.dll` to run native tests. The native Windows
-workflow builds the pinned DLL with a static CRT on windows/amd64 and
-windows/arm64 and runs the full external-tag and default-tag suites against it,
-requiring every test to pass without skips. It also classifies direct and
-delay-load imports and runs a `/MT` native consumer that rejects redistributable
-CRT modules before and after native operations. On windows/amd64 it also runs
-the full external-tag suite with `-race`; the Go race detector has no
-windows/arm64 support, so that lane is recorded as unsupported rather than
-skipped. The CI workflow does not publish modules; published Windows modules and
-their cold public consumers are recorded in the release notes, and [native
-packages](native-packages.md) describes the validation lanes.
+On Windows, the native jobs acquire the official `lance_c.dll` on both
+architectures. They check the direct and delay-load import closure and run a
+native `/MT` consumer that rejects redistributable CRT modules before and after
+native operations. The Go suite runs with the supplied DLL, and amd64 also runs
+with the Go race detector. The default bundle runs on both architectures.
+See [native packages](native-packages.md) for the supported targets and native
+validation details.
 
 Native tests exercise create/close/reopen, metadata, scans, projection/filter/
 ordering, row selection, retained batches, write modes, nullable sliced data,
@@ -290,26 +288,13 @@ C layouts, producer ownership, release callbacks and stream reader lifetimes.
 The race lane also enables Go's pointer checks; native Rust internals are outside
 Go's race detector.
 
-The CI workflow runs on pull requests and pushes to `main`. It also runs
-[`scripts/verify-quickstart.sh`](https://github.com/lance-format/lance-go/blob/main/scripts/verify-quickstart.sh) in local-source
-mode with `LANCE_GO_QUICKSTART_SOURCE_DIR`, which builds a consumer module that
-replaces the root module with the checkout, checks the roundtrip output and
-the selected artifact module, then reruns the example with the exact native
-library extracted and a read-only runtime cache. The same job runs the bundled RTree and
-raw Blob v2 regressions from the checkout. Neither step resolves the root
-revision through the public proxy; the artifact module version still comes from
-the public proxy and checksum database. The default Go lane
-runs `TestCreateReopenMetadataAndScan` with `LANCE_LIB_PATH` unset and a fresh
-`XDG_CACHE_HOME`, requires it to pass rather than skip, and checks the unpacked
-cache entry's SHA-256. That cache entry can only be created by the registered
-bundle, so the check cannot pass by silently loading a system library. A
-separate job acquires the pinned `lance-c` release library and runs the native
-suite against it; a race job reuses that library with Go's race detector. The
-cross-build matrix checks Linux amd64 and arm64 plus macOS arm64; it does not
-establish native runtime support on those other platforms. A separate Windows
-workflow tests Windows amd64 and arm64; its native evidence lane runs the full
-Go SDK suite against the pinned release DLL on both hosted runners, with a
-`CGO 1` race lane on amd64.
+CI runs on PR merge trees. The native jobs run the bundled RTree, raw Blob v2,
+namespace and dataset regressions with `LANCE_LIB_PATH` unset. Linux amd64 also
+runs [`scripts/verify-quickstart.sh`](../scripts/verify-quickstart.sh) to check
+extraction and deployment with `LANCE_LIB_PATH` and a read-only cache location.
+The supplied-library Linux job shares its acquired library with the race job.
+For a release with a new native pin, CI uses the final companion modules from
+its file proxy. The [release procedure](../RELEASING.md) describes publication.
 
 ## Go version support
 
@@ -318,17 +303,9 @@ The module's floor is the `go` directive in `go.mod`, and the nested
 each lane runs the declared floor or the exact installed stable toolchain instead
 of silently switching.
 
-- `.github/workflows/ci.yml` and `windows.yml` test the floor and `stable`.
-- Lanes with `go-version-file: go.mod` (native, cross, module-origin and
-  public-consumer workflows) run the floor.
-- `scripts/public-consumer/run.sh` and `run-windows.ps1` assert the expected
-  toolchain explicitly (the driver holds `go1.26.x` for this checkout), require
-  the downloaded root module to declare that expected version, and accept an
-  immutable companion module whose directive is not newer than the SDK floor.
-  The Unix driver also writes a `cache-probe` fixture that declares the expected
-  floor; the Windows driver creates its consumer modules with the running
-  toolchain. Both drivers implement the contract separately, so a floor bump
-  updates their assertions and the Unix fixture as well as `go.mod`.
+- The Linux and Windows Go CI matrices test the floor and `stable`.
+- Jobs with `go-version-file: go.mod` use the floor for native tests, cross
+  builds and publication checks.
 - `internal/tools/artifactgen` and `scripts/go-module-origin/generator` write
   the floor into newly published artifact modules. Published artifact modules
   are immutable and keep the directive they were published with.
@@ -339,8 +316,7 @@ When the floor changes, update these declarations together:
 
 - the `go` directive in `go.mod` and `internal/tools/go.mod`;
 - the Go matrices and their minimum-version conditionals in the CI workflows;
-- the artifact module generators and their fixture tests;
-- the public-consumer drivers, fixtures and toolchain assertions;
+- the artifact module generators and the origin generator's `go.mod`;
 - README, this document and RELEASING.md.
 
 The release notes and migration notes record the new minimum and the toolchain
@@ -350,8 +326,8 @@ behavior change.
 
 Maintenance commands, compatibility fixtures and the soak benchmark live under
 `internal/` so they are not part of the public SDK package surface. On the root
-module, `go list ./...` exposes only the public SDK packages, `internal/...`,
-the `scripts/`-hosted harness sources, and user-facing `examples/...`.
+module, `go list ./...` exposes the public SDK packages, `internal/...`, and
+user-facing `examples/...`.
 
 ```text
 *.go              public Dataset, Session, Write, Scanner, transaction, fragment and option APIs
@@ -376,9 +352,7 @@ locate the repository root from their working directory, and `-root` or `-pin`
 still override it. `go -C` makes `internal/tools` the tool process's working
 directory, so pass absolute paths for `-root`, `-pin`, `-header`, `-out`,
 `-module`, `-library` and `LANCE_C_HEADER`; relative values resolve there, not
-in the caller's directory. The public-consumer fixture programs live in
-`scripts/public-consumer/consumer-src/` because they deliberately compile
-against the published root SDK rather than the working tree.
+in the caller's directory.
 
 The Arrow bridge is independent of the loader and Lance FFI. Native calls and
 thread-local error extraction stay in `internal/ffi`; public resource ownership

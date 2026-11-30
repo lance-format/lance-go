@@ -261,5 +261,8 @@ while IFS=$'\t' read -r priority key hash size kind immutable ctype cache; do
   fi
 done < "$tmp/objects.tsv"
 
-[[ $dry_run == 1 ]] && echo "preflight verified"
-echo "publication verified"
+if [[ $dry_run == 1 ]]; then
+  echo "dry run: all local publication bytes verified"
+else
+  echo "publication verified"
+fi

@@ -1,11 +1,7 @@
 # Static Go module origin
 
-This directory generates and publishes the per-target Lance-C artifact modules
-from an existing root checkout. The SDK root stays
-`github.com/lance-format/lance-go`; artifact modules are ordinary Go modules
-served from a static origin, not Git tags.
-
-## Public layout
+The root module is `github.com/lance-format/lance-go`. The five companion
+modules are served as immutable Go proxy objects under `go.lance.org`.
 
 ```text
 liblance/<target>                                      # go-import HTML
@@ -15,117 +11,83 @@ modules/go.lance.org/liblance/<target>/@v/<version>.mod
 modules/go.lance.org/liblance/<target>/@v/<version>.zip
 ```
 
-The discovery object contains `go-import` metadata with
-`go.lance.org/liblance/<target> mod https://go.lance.org/modules`. The query
-string is ignored by the static object; no Worker is required.
+The discovery object advertises the `mod` endpoint
+`https://go.lance.org/modules`. The generator adds `LICENSE`, a Go module file,
+generated metadata and a verified zstd payload to each ZIP. The manifest pins
+the origin bytes, native release and commit, and Go checksums. The tested SDK
+Git tree is recorded by CI after checkout, so preparing the manifests and
+lockfiles does not depend on the hash of the eventual release PR or merge.
 
-The repository records each publication in
-`scripts/go-module-origin/<artifact-version>.identity.json`; the publish
-workflow inputs pin the active one. `v0.2.0-preview.1.identity.json` was the
-first recorded publication: version/time, SDK source commit, upstream `lance-c`
-release, workflow runs, candidate hashes, module h1 values, and the staged
-manifest SHA-256. `verify-candidate-identity.py` compares candidate files with a
-supplied identity file; it does not discover a new one. A later native version
-needs a new reviewed identity file from its hosted candidate runs and updated
-publish-workflow inputs; an identity file does not describe later versions.
+## Prepare and test the origin
 
-## Local generation
-
-Normalize the exact hosted extraction trees with `stage-candidates.sh` (Unix artifacts have `module/` at the artifact root; Windows artifacts have `<target>/module/`), then set the roles explicitly. `SOURCE_COMMIT` is the SDK commit the candidates were built from, not the upstream native commit, and `SOURCE_RELEASE` is the upstream `lance-c` release:
+From the intended release checkout on Linux, use the Go version in `go.mod`.
+Set `VERSION` to the final companion version, `RELEASE_TIME` to the final UTC
+`.info` timestamp, and `OUT_DIR` to the absolute path to a new directory.
 
 ```sh
-: "${ARTIFACT_VERSION:?new companion module version}"
-: "${SDK_SOURCE_COMMIT:?SDK commit the candidates were built from}"
-: "${NATIVE_SOURCE_RELEASE:?upstream lance-c release}"
-: "${RELEASE_TIME:?origin .info time in RFC3339}"
-: "${CANDIDATES:?normalized candidates directory}"
-
-scripts/go-module-origin/stage-candidates.sh /path/to/downloads "$CANDIDATES"
-python3 scripts/go-module-origin/verify-candidate-identity.py \
-  "scripts/go-module-origin/${ARTIFACT_VERSION}.identity.json" "$CANDIDATES"
-VERSION="$ARTIFACT_VERSION" \
-SOURCE_COMMIT="$SDK_SOURCE_COMMIT" \
-SOURCE_RELEASE="$NATIVE_SOURCE_RELEASE" \
-RELEASE_TIME="$RELEASE_TIME" \
-CANDIDATES_DIR="$CANDIDATES" \
-OUT_DIR="$HOME/Code/experiments/lance-go-module-origin/$ARTIFACT_VERSION" \
+export VERSION RELEASE_TIME OUT_DIR
 scripts/build-go-module-origin.sh
 ```
 
-`scripts/build-go-module-origin.sh` defaults to the recorded
-`v0.2.0-preview.1` publication; every value above must be set for a new version.
+The script uses `fetch-lance-c-release` with the checkout's `lance-c` pin and
+`scripts/sync-lance-c.sh` to generate the companions. To reuse the official
+archives already acquired for this pin, set `LANCE_C_ARCHIVE_DIR` to their
+absolute directory with the published checksum sidecars. XZ requires
+`.sha256`. A full Zstandard SDK also requires `.sha512`. The acquisition tool
+checks their checksums, header and target identity. If changing the generator
+or selectors, `sync-lance-c.sh` emits the generated selector for each target.
+The local origin script can accept previously generated `<target>/module`
+directories with `CANDIDATES_DIR`. PR CI generates and tests the ZIPs from the
+pinned official archives.
 
-The generator verifies each compressed and uncompressed payload against its
-`artifact.go` constants and writes `.info`, `.mod`, `.zip`, `@v/list`,
-discovery HTML, `manifest.json`, and `manifest.tsv`. The output is staging data;
-do not commit payloads or ZIPs.
-
-Verify locally:
+Use the generated file proxy to compute the real module requirements and
+checksums. Keep the public checksum database for other dependencies.
 
 ```sh
-ORIGIN_DIR=$OUT_DIR scripts/test-go-module-origin.sh
+export GOPROXY="file://$OUT_DIR/modules,https://proxy.golang.org"
+export GONOSUMDB='go.lance.org/liblance/*'
+export GOWORK=off
+for target in darwin-arm64 linux-amd64 linux-arm64 windows-amd64 windows-arm64; do
+  go mod edit -require="go.lance.org/liblance/$target@$VERSION"
+done
+go mod tidy
+sha256sum "$OUT_DIR/manifest.json"
 ```
 
-This checks the Go module protocol, local HTTP discovery, the version and
-library hashes pinned by the active workflow/identity, and the SDK roundtrip
-with `CGO_ENABLED=0` and no `LANCE_LIB_PATH`. The SDK roundtrip resolves the
-current root requirements; before the repin it may exercise the previous
-published companions, so preview-version verification is the per-ZIP h1 and
-library digest above, and the repin PR tests the new root end to end. The
-version and hash assertions are fixed to that active publication; a later native
-version requires a reviewed update to this test, the identity file and the
-workflow inputs before the origin can be accepted.
+Commit the resulting `go.mod`, `go.sum` and release inputs described in
+[RELEASING.md](../../RELEASING.md). In `releases/<root-tag>.json`, set the three
+origin fields to the values used above:
+
+```json
+{
+  "origin": {
+    "version": "<companion-version>",
+    "time": "<UTC RFC3339 timestamp>",
+    "manifest_sha256": "<SHA-256 of manifest.json>"
+  }
+}
+```
+
+The origin directory and ZIPs stay outside Git. The PR verifies the manifest
+hash and tests the real module paths and versions without Go replacements.
+The published identity files for older releases remain in this directory.
 
 ## Publisher
 
+The protected release workflow loads the CI origin artifact by ID and checks
+the manifest SHA-256 against the merged release descriptor. The publisher
+checks the size and SHA-256 of every local object before writing. It uses
+create-only `If-None-Match: *` for immutable objects and verifies every write.
+It accepts an existing object only when its bytes match. `@v/list` merges
+versions through conditional updates using the exact quoted ETag from R2.
+
+A credential-free local invocation can validate an existing staging artifact:
+
 ```sh
-scripts/publish-go-module-origin.sh \
-  --manifest "$OUT_DIR/manifest.json" \
-  --bucket "$R2_BUCKET" \
-  --endpoint "$R2_S3_ENDPOINT"
+scripts/publish-go-module-origin.sh --manifest "$OUT_DIR/manifest.json" \
+  --bucket unused --endpoint https://example.invalid --dry-run
 ```
 
-The publisher validates every manifest key, path, size, and SHA-256 before any
-network request. Immutable `.info`, `.mod`, `.zip`, and discovery objects use
-create-only `If-None-Match: *`; a conflict aborts without overwrite. `@v/list`
-is merged with existing versions and updated with `If-Match` using the exact
-quoted ETag returned by R2, with bounded retries. There is no unquoted ETag or
-overwrite fallback.
-
-## CI publication
-
-`.github/workflows/publish-go-module-origin.yml` is manual
-`workflow_dispatch` only, on `refs/heads/main`. Its staging job downloads the
-exact same-repo candidate artifacts from the pinned runs, verifies the pinned
-identity file, regenerates the origin, checks the exact manifest SHA-256, and
-uploads the staging tree. The protected `publish` job runs only with
-`publish=true`, has `environment: go-module-origin`, downloads its own staging
-artifact, and maps the environment's R2 secrets to AWS CLI environment
-variables only on the publish step. It never reads credentials in the staging
-job or in a PR.
-
-First dispatch arguments:
-
-```text
-ref: main
-publish: true
-```
-
-All other release inputs are fixed in the workflow and identity file. The
-workflow inputs (`ORIGIN_VERSION`, `ORIGIN_TIME`, `ORIGIN_SOURCE_COMMIT`,
-`ORIGIN_SOURCE_RELEASE`, `ORIGIN_MANIFEST_SHA256`, `UNIX_RUN_ID`,
-`WINDOWS_RUN_ID`, `WINDOWS_ATTEMPT`) and the identity file pin the active
-publication. Windows candidate artifact names include the producer run attempt;
-update `WINDOWS_ATTEMPT` together with `WINDOWS_RUN_ID` and verify both against
-the hosted artifact inventory. The workflow
-checks out `main`, so its generator is whatever main contains at dispatch; the
-identity file and manifest hash pin the result. A later native version requires
-a new reviewed identity file, new pinned candidate runs, updated inputs and a
-generator whose Go floor is the reviewed one; there is no generic publish path
-that discovers them. Do not dispatch the publisher, merge the PR, adopt modules,
-or create the root tag until the leader has reviewed and authorized it. The real
-R2 acceptance probe is performed after the handoff.
-
-`.github/workflows/go-module-origin-checks.yml` runs generator unit tests,
-shell/Python syntax checks, and a local mock publisher test on PRs. It does not
-access R2.
+The generator tests and the release selection and publisher fixtures run on
+changes to the release tooling. The publisher fixture exercises partial
+publication recovery and ETag-guarded version-list updates on loopback.
