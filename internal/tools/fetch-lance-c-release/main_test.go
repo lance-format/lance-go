@@ -3,7 +3,9 @@ package main
 import (
 	"archive/tar"
 	"bytes"
+	"crypto"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -17,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/lance-format/lance-go/internal/tools/headeridentity"
 	"github.com/ulikunitz/xz"
 )
@@ -49,8 +52,19 @@ func TestReadPin(t *testing.T) {
 	if pinned.repo != "https://github.com/lancedb/lance-c" ||
 		pinned.release != "v0.2.0-beta.1" ||
 		pinned.commit != "e2564b89be36bb18f5beff6d673daf9dfff8c986" ||
-		pinned.headerSHA != "90e52d19f7cedb6cd52a83024927453f0ded5f13e24ed2adae8684cd9d4b0d8d" {
+		pinned.headerSHA != "90e52d19f7cedb6cd52a83024927453f0ded5f13e24ed2adae8684cd9d4b0d8d" ||
+		pinned.archiveFormat != tarXZ {
 		t.Fatalf("unexpected pin: %+v", pinned)
+	}
+
+	for _, format := range []archiveFormat{tarXZ, tarZstd} {
+		t.Run(string(format), func(t *testing.T) {
+			content := testPinFile + fmt.Sprintf("\nconst upstreamArchiveFormat = %q\n", format)
+			pinned, err := readPin(writeFile(t, t.TempDir(), "upstream.go", content))
+			if err != nil || pinned.archiveFormat != format {
+				t.Fatalf("readPin = %+v, %v, want archive format %q", pinned, err, format)
+			}
+		})
 	}
 
 	cases := []struct {
@@ -87,6 +101,16 @@ func TestReadPin(t *testing.T) {
 			name:    "uppercase header hash",
 			content: strings.Replace(testPinFile, "90e52d19f7cedb6cd52a83024927453f0ded5f13e24ed2adae8684cd9d4b0d8d", "90E52D19F7CEDB6CD52A83024927453F0DED5F13E24ED2ADAEA8684CD9D4B0D8D", 1),
 			want:    "upstreamHeaderSHA256",
+		},
+		{
+			name:    "unknown archive format",
+			content: testPinFile + "\nconst upstreamArchiveFormat = \"tar.gz\"\n",
+			want:    "upstreamArchiveFormat",
+		},
+		{
+			name:    "nonliteral archive format",
+			content: testPinFile + "\nconst upstreamArchiveFormat = \"tar.\" + \"zst\"\n",
+			want:    "declare upstreamArchiveFormat as a string literal",
 		},
 	}
 	for _, testCase := range cases {
@@ -142,9 +166,9 @@ func TestParsePublishedSHA256(t *testing.T) {
 		"missing trailing newline": digest + "  " + asset,
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, err := parsePublishedSHA256([]byte(content), asset)
+			got, err := parsePublishedChecksum([]byte(content), asset, crypto.SHA256)
 			if err != nil {
-				t.Fatalf("parsePublishedSHA256: %v", err)
+				t.Fatalf("parsePublishedChecksum: %v", err)
 			}
 			if got != digest {
 				t.Fatalf("got %q, want %q", got, digest)
@@ -164,9 +188,9 @@ func TestParsePublishedSHA256(t *testing.T) {
 	}
 	for name, testCase := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := parsePublishedSHA256([]byte(testCase.content), asset)
+			_, err := parsePublishedChecksum([]byte(testCase.content), asset, crypto.SHA256)
 			if err == nil || !strings.Contains(err.Error(), testCase.want) {
-				t.Fatalf("parsePublishedSHA256 error = %v, want one mentioning %q", err, testCase.want)
+				t.Fatalf("parsePublishedChecksum error = %v, want one mentioning %q", err, testCase.want)
 			}
 		})
 	}
@@ -345,13 +369,13 @@ func TestDownloadOnce(t *testing.T) {
 
 	client := &http.Client{Timeout: 10 * time.Second}
 	destination := filepath.Join(t.TempDir(), "asset")
-	digest, size, err := downloadOnce(client, server.URL+"/asset", destination)
+	downloaded, err := downloadOnce(client, server.URL+"/asset", destination, true)
 	if err != nil {
 		t.Fatalf("downloadOnce: %v", err)
 	}
-	sum := sha256.Sum256(content)
-	if digest != hex.EncodeToString(sum[:]) || size != int64(len(content)) {
-		t.Fatalf("downloadOnce = %s, %d bytes", digest, size)
+	if downloaded.sha256 != fmt.Sprintf("%x", sha256.Sum256(content)) ||
+		downloaded.sha512 != fmt.Sprintf("%x", sha512.Sum512(content)) || downloaded.size != int64(len(content)) {
+		t.Fatalf("downloadOnce = %+v", downloaded)
 	}
 	written, err := os.ReadFile(destination)
 	if err != nil {
@@ -361,7 +385,7 @@ func TestDownloadOnce(t *testing.T) {
 		t.Fatal("downloaded bytes differ from the response")
 	}
 
-	_, _, err = downloadOnce(client, server.URL+"/missing", filepath.Join(t.TempDir(), "missing"))
+	_, err = downloadOnce(client, server.URL+"/missing", filepath.Join(t.TempDir(), "missing"), false)
 	var failure statusError
 	if !errors.As(err, &failure) || failure.code != http.StatusNotFound || retryable(err) {
 		t.Fatalf("missing asset returned %v, want a non-retryable HTTP 404", err)
@@ -569,10 +593,10 @@ func TestReadAdoptedModule(t *testing.T) {
 
 func TestVerifyArchiveChecksum(t *testing.T) {
 	const digest = "76df5338b16e02627e715a3bbe6df554ce7e280e2c2d7497fa01ff76bea7ebf5"
-	if err := verifyArchiveChecksum(digest, digest, "asset.tar.xz.sha256"); err != nil {
+	if err := verifyArchiveChecksum(digest, digest, "asset.tar.xz.sha256", crypto.SHA256); err != nil {
 		t.Fatalf("verifyArchiveChecksum: %v", err)
 	}
-	if err := verifyArchiveChecksum(digest, strings.Repeat("b", 64), "asset.tar.xz.sha256"); err == nil {
+	if err := verifyArchiveChecksum(digest, strings.Repeat("b", 64), "asset.tar.xz.sha256", crypto.SHA256); err == nil {
 		t.Fatal("verifyArchiveChecksum accepted a mismatched checksum")
 	}
 }
@@ -593,7 +617,7 @@ func TestReplacedArchiveWithMatchingChecksumIsRejected(t *testing.T) {
 	stubAdoptedModule(t, "example.com/artifact", "v0.1.0", writeArtifactMetadata(t, spec, pinned, adoptedLibrarySHA, 342441416))
 
 	replacementArchiveSHA := strings.Repeat("c", 64)
-	if err := verifyArchiveChecksum(replacementArchiveSHA, replacementArchiveSHA, "asset.tar.xz.sha256"); err != nil {
+	if err := verifyArchiveChecksum(replacementArchiveSHA, replacementArchiveSHA, "asset.tar.xz.sha256", crypto.SHA256); err != nil {
 		t.Fatalf("a self-consistent replacement checksum must pass the published-checksum check: %v", err)
 	}
 	if _, err := verifyIndependentIdentity(root, spec, pinned, strings.Repeat("d", 64), 342441416); err == nil ||
@@ -717,18 +741,26 @@ type tarEntry struct {
 	typeflag byte
 }
 
-func writeTarXZ(t *testing.T, path string, entries []tarEntry) {
+func writeTarArchive(t *testing.T, path string, entries []tarEntry) {
 	t.Helper()
 	file, err := os.Create(path)
 	if err != nil {
 		t.Fatalf("create archive: %v", err)
 	}
 	defer file.Close()
-	xzWriter, err := xz.NewWriter(file)
-	if err != nil {
-		t.Fatalf("create xz writer: %v", err)
+	var compressed io.WriteCloser
+	switch filepath.Ext(path) {
+	case ".xz":
+		compressed, err = xz.NewWriter(file)
+	case ".zst":
+		compressed, err = zstd.NewWriter(file)
+	default:
+		t.Fatalf("unexpected fixture archive extension: %s", path)
 	}
-	tarWriter := tar.NewWriter(xzWriter)
+	if err != nil {
+		t.Fatalf("create compression writer: %v", err)
+	}
+	tarWriter := tar.NewWriter(compressed)
 	for _, entry := range entries {
 		typeflag := entry.typeflag
 		if typeflag == 0 {
@@ -750,15 +782,15 @@ func writeTarXZ(t *testing.T, path string, entries []tarEntry) {
 	if err := tarWriter.Close(); err != nil {
 		t.Fatalf("close tar writer: %v", err)
 	}
-	if err := xzWriter.Close(); err != nil {
-		t.Fatalf("close xz writer: %v", err)
+	if err := compressed.Close(); err != nil {
+		t.Fatalf("close compression writer: %v", err)
 	}
 }
 
 func TestExtractMembers(t *testing.T) {
 	lib := bytes.Repeat([]byte("library bytes"), 1024)
 	archive := filepath.Join(t.TempDir(), "release.tar.xz")
-	writeTarXZ(t, archive, []tarEntry{
+	writeTarArchive(t, archive, []tarEntry{
 		{name: "./", typeflag: tar.TypeDir},
 		{name: "./include/", typeflag: tar.TypeDir},
 		{name: "./include/lance/", typeflag: tar.TypeDir},
@@ -794,7 +826,7 @@ func TestExtractMembers(t *testing.T) {
 	}
 
 	linkArchive := filepath.Join(t.TempDir(), "link.tar.xz")
-	writeTarXZ(t, linkArchive, []tarEntry{
+	writeTarArchive(t, linkArchive, []tarEntry{
 		{name: "./lib/liblance_c.so", data: []byte("target")},
 		{name: "./include/lance/lance.h", typeflag: tar.TypeSymlink},
 	})
@@ -804,7 +836,7 @@ func TestExtractMembers(t *testing.T) {
 	}
 
 	duplicateArchive := filepath.Join(t.TempDir(), "duplicate.tar.xz")
-	writeTarXZ(t, duplicateArchive, []tarEntry{
+	writeTarArchive(t, duplicateArchive, []tarEntry{
 		{name: "./lib/liblance_c.so", data: []byte("one")},
 		{name: "./lib/liblance_c.so", data: []byte("two")},
 	})
@@ -837,13 +869,14 @@ func TestAcquireSplitHeaders(t *testing.T) {
 	pinned.repo = "https://example.invalid"
 	pinned.release = "v0.2.0-beta.1"
 	pinned.headerSHA = sha256Hex([]byte(headers["include/lance/lance.h"]))
+	pinned.archiveFormat = tarZstd
 	spec, err := resolveTarget("linux/amd64")
 	if err != nil {
 		t.Fatalf("resolveTarget: %v", err)
 	}
-	archiveName := "lance-c-v0.2.0-beta.1-x86_64-unknown-linux-gnu.tar.xz"
+	archiveName := "lance-c-v0.2.0-beta.1-x86_64-unknown-linux-gnu.tar.zst"
 	lib := append(syntheticELF(62), bytes.Repeat([]byte{0}, 128)...)
-	archivePath := filepath.Join(t.TempDir(), "release.tar.xz")
+	archivePath := filepath.Join(t.TempDir(), "release.tar.zst")
 	entries := []tarEntry{
 		{name: "include/", typeflag: tar.TypeDir},
 		{name: "include/lance/", typeflag: tar.TypeDir},
@@ -854,15 +887,18 @@ func TestAcquireSplitHeaders(t *testing.T) {
 	entries = append(entries,
 		tarEntry{name: "include/lance/lance.hpp", data: []byte("// C++ only\n")},
 		tarEntry{name: "lib/", typeflag: tar.TypeDir},
+		tarEntry{name: "lib/liblance_c.a", data: []byte("static archive")},
 		tarEntry{name: "lib/liblance_c.so", data: lib},
 	)
-	writeTarXZ(t, archivePath, entries)
+	writeTarArchive(t, archivePath, entries)
 	archiveBytes, err := os.ReadFile(archivePath)
 	if err != nil {
 		t.Fatalf("read archive: %v", err)
 	}
 	archiveSHA := sha256Hex(archiveBytes)
+	archiveSHA512 := fmt.Sprintf("%x", sha512.Sum512(archiveBytes))
 	checksum := archiveSHA + "  " + archiveName + "\n"
+	checksum512 := archiveSHA512 + "  " + archiveName + "\n"
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -870,6 +906,8 @@ func TestAcquireSplitHeaders(t *testing.T) {
 			_, _ = w.Write(archiveBytes)
 		case "/releases/download/v0.2.0-beta.1/" + archiveName + ".sha256":
 			_, _ = io.WriteString(w, checksum)
+		case "/releases/download/v0.2.0-beta.1/" + archiveName + ".sha512":
+			_, _ = io.WriteString(w, checksum512)
 		default:
 			http.NotFound(w, r)
 		}
@@ -901,14 +939,19 @@ func TestAcquireSplitHeaders(t *testing.T) {
 		if string(gotIdentity) != identity+"\n" {
 			t.Fatalf("identity = %q, want %q", gotIdentity, identity+"\n")
 		}
-		if _, err := os.Stat(filepath.Join(out, "include", "lance", "lance.hpp")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("lance.hpp was extracted: %v", err)
+		for _, name := range []string{"include/lance/lance.hpp", "lib/liblance_c.a"} {
+			if _, err := os.Stat(filepath.Join(out, filepath.FromSlash(name))); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected extracted member %s: %v", name, err)
+			}
 		}
 		record, err := os.ReadFile(filepath.Join(out, recordName))
 		if err != nil {
 			t.Fatalf("read record: %v", err)
 		}
 		for _, want := range []string{
+			"archive_name=" + archiveName + "\n",
+			"archive_sha512=" + archiveSHA512 + "\n",
+			"published_sha512=" + archiveSHA512 + "\n",
 			"header_count=3\n",
 			"abi_header=" + filepath.Join(out, "include", "lance") + "\n",
 			"header_identity_sha256=" + identity + "\n",
@@ -953,6 +996,15 @@ func TestAcquireSplitHeaders(t *testing.T) {
 		}
 	})
 
+	t.Run("umbrella differs from pin", func(t *testing.T) {
+		wrongPin := pinned
+		wrongPin.headerSHA = strings.Repeat("0", 64)
+		err := acquire(wrongPin, spec, t.TempDir(), root, headerExpectation{manifest: manifest, identity: identity})
+		if err == nil || !strings.Contains(err.Error(), "does not contain the pinned header") {
+			t.Fatalf("acquire error = %v, want a pinned umbrella mismatch", err)
+		}
+	})
+
 	t.Run("crlf windows headers", func(t *testing.T) {
 		crlfDir := t.TempDir()
 		crlfEntries := []tarEntry{
@@ -963,8 +1015,8 @@ func TestAcquireSplitHeaders(t *testing.T) {
 			{name: "lib/", typeflag: tar.TypeDir},
 			{name: "lib/liblance_c.so", data: lib},
 		}
-		crlfArchive := filepath.Join(crlfDir, "release.tar.xz")
-		writeTarXZ(t, crlfArchive, crlfEntries)
+		crlfArchive := filepath.Join(crlfDir, "release.tar.zst")
+		writeTarArchive(t, crlfArchive, crlfEntries)
 		crlfBytes, err := os.ReadFile(crlfArchive)
 		if err != nil {
 			t.Fatalf("read archive: %v", err)
@@ -976,6 +1028,8 @@ func TestAcquireSplitHeaders(t *testing.T) {
 				_, _ = w.Write(crlfBytes)
 			case "/releases/download/v0.2.0-beta.1/" + archiveName + ".sha256":
 				_, _ = io.WriteString(w, crlfChecksum)
+			case "/releases/download/v0.2.0-beta.1/" + archiveName + ".sha512":
+				_, _ = fmt.Fprintf(w, "%x  %s\n", sha512.Sum512(crlfBytes), archiveName)
 			default:
 				http.NotFound(w, r)
 			}
@@ -1012,7 +1066,7 @@ func TestAcquireLegacySingleHeaderRecordUnchanged(t *testing.T) {
 	archiveName := "lance-c-v0.2.0-beta.1-x86_64-unknown-linux-gnu.tar.xz"
 	lib := append(syntheticELF(62), bytes.Repeat([]byte{0}, 128)...)
 	archivePath := filepath.Join(t.TempDir(), "release.tar.xz")
-	writeTarXZ(t, archivePath, []tarEntry{
+	writeTarArchive(t, archivePath, []tarEntry{
 		{name: "./include/lance/lance.h", data: []byte(header)},
 		{name: "./include/lance/lance.hpp", data: []byte("// C++ only\n")},
 		{name: "./lib/liblance_c.so", data: lib},
@@ -1047,7 +1101,7 @@ func TestAcquireLegacySingleHeaderRecordUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read record: %v", err)
 	}
-	for _, unwanted := range []string{"header_manifest=", "header_identity_sha256="} {
+	for _, unwanted := range []string{"header_manifest=", "header_identity_sha256=", "archive_sha512=", "published_sha512="} {
 		if strings.Contains(string(record), unwanted) {
 			t.Fatalf("legacy record unexpectedly contains %q:\n%s", unwanted, record)
 		}

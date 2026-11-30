@@ -102,10 +102,12 @@ takes a long time. This Rust floor applies only to source builds; the prebuilt
 companions and native CI checks do not compile Rust, and the Go module minimum
 remains Go 1.26.0.
 
-CI and release packaging do not use this path. They acquire the official release
-archive for `upstreamRelease` through `internal/tools/fetch-lance-c-release`,
-which verifies the published per-asset checksum, the pinned header identity, and
-the target machine. It also compares the acquired library with the
+CI and release packaging acquire the official full SDK for `upstreamRelease`
+through `internal/tools/fetch-lance-c-release`. Historical pins default to
+`.tar.xz` with a `.sha256` sidecar. A pin with
+`upstreamArchiveFormat = "tar.zst"` selects the full `.tar.zst` and requires
+both `.sha256` and `.sha512` sidecars. The tool verifies the sidecars before
+extracting the library and headers and checking their identities. It also compares the acquired library with the
 `UncompressedSHA256` that the adopted artifact module declares; after a pin bump
 that check stays inactive until the new modules are published. Build from source
 when you are changing `lance-c`, or when the pin has no matching release
