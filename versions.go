@@ -80,8 +80,13 @@ func (d *Dataset) VersionRefs(ctx context.Context) ([]uint64, error) {
 // A successful restore always creates a new commit, including when version is
 // already the latest version.
 //
-// Avoid calling Restore if either the current version or the target version
-// has a MemWAL. Restore cannot roll back MemWAL shard state. See Lance's
+// The lance-c v0.2.1-beta.8 library bundled in Go v0.3.1-preview.5 rejects
+// Restore when either the current or target version has a MemWAL. The returned
+// error satisfies errors.Is(err, ErrNotSupported).
+//
+// With stable lance-c v0.2.1 (Lance 15.0.0), Restore can proceed in either
+// case. Callers using that library must avoid Restore when either version has
+// a MemWAL because Restore cannot roll back MemWAL shard state. See Lance's
 // [refuse_mem_wal_restore] for the rationale.
 //
 // The committed version is reported as success even if ctx is canceled while
