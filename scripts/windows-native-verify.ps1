@@ -205,7 +205,7 @@ function Write-Summary {
 		"| Item | Value |",
 		"| --- | --- |",
 		"| Architecture | $Architecture |",
-		"| Native input | official lance-c release archive |",
+		"| Native input | $script:NativeInput |",
 		"| Upstream release | $script:UpstreamRelease |",
 		"| Upstream commit | $script:SourceCommit |",
 		"| Release archive | $script:ArchiveName |",
