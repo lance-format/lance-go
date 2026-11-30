@@ -56,10 +56,29 @@ the topic branch is deleted.
 Dispatch **Unix native** or **Windows native** with `candidate_run` set to the
 `lance-format/lance-c` branch **Release** run ID and
 `candidate_artifact_sha256` set to the lower-case SHA-256 of the target's
-Actions artifact ZIP. The amd64 job compares the full candidate SDK with the
-pinned public SDK, records the transfer and verification times, and runs the
-native checks for that platform, including the Windows MSVC link and consumer.
-The release PR uses the official SDK through the pinned-release path.
+Actions artifact ZIP. Supply `candidate_identity` with the C producer's
+independently checked identities for that upload. The JSON object uses these
+fields:
+
+- `c_run`, `artifact_id`, and `zip_bytes` are positive integers.
+- `c_head` is the full C commit SHA, `zip_sha256` is the ZIP digest, `target` is
+  `linux/amd64` or `windows/amd64`, and `release` is the tag used in the asset name.
+- `library_bytes` and `library_sha256` identify the shared library.
+  `library_format` and `library_machine` specify `ELF64` and `x86-64` for Linux,
+  or `PE32+` and `x86-64` for Windows.
+- `header_count` counts the Go C headers. `header_bytes` and `header_sha256`
+  identify the LF-normalized `lance.h`. `header_archive_sha256` hashes its raw
+  bytes, and `header_identity_sha256` hashes the sorted LF-normalized
+  `HEADER-MANIFEST`.
+- `import_library_bytes` and `import_library_sha256` identify the Windows
+  import library and are required for Windows only.
+
+Use lowercase hexadecimal digests and JSON integers for counts and sizes. The
+amd64 job times the pinned public SDK with its Go companion check and verifies
+the uploaded SDK against the producer identity. The evidence includes both
+acquisitions, artifact transfer and verification times, and the Windows MSVC
+consumer link and run when applicable. The release PR uses the official SDK
+through the pinned-release path.
 
 ### API compatibility review
 
