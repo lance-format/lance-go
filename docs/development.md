@@ -108,8 +108,11 @@ through `internal/tools/fetch-lance-c-release`. Historical pins default to
 `upstreamArchiveFormat = "tar.zst"` selects the full `.tar.zst` and requires
 both `.sha256` and `.sha512` sidecars. The tool verifies the sidecars before
 extracting the library and headers and checking their identities. It also compares the acquired library with the
-`UncompressedSHA256` that the adopted artifact module declares; after a pin bump
-that check stays inactive until the new modules are published. Build from source
+`UncompressedSHA256` that the adopted artifact module declares. Ordinary local
+acquisition may skip that comparison until the matching module is resolvable;
+release CI sets `LANCE_C_REQUIRE_COMPANION` for a release tag, so the final
+companion and selector must resolve and match before the release PR can merge.
+Build from source
 when you are changing `lance-c`, or when the pin has no matching release
 archive.
 
