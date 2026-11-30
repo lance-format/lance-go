@@ -1,0 +1,58 @@
+{
+ "manifest_sha256": "a7d11bad53c3ae5dc0195836ca9254d0cbe50c68e9e16e674f47cd97b4ff40bc",
+ "source_commit": "682d6672f886afe87fc43b82fcc69a34d2db6e7c",
+ "source_release": "v0.2.1",
+ "targets": {
+  "darwin-arm64": {
+   "candidate_artifact_go_sha256": "6eb1457dc9c3079de6b60e6377fad3716e27b5572063290db2cbe9f8d742119d",
+   "candidate_artifact_name": "unix-native-candidate-darwin-arm64",
+   "candidate_go_mod_sha256": "f98e6e1c98b27cc05189637a0e3052a4fa22740454920f509d1e627be661a683",
+   "candidate_payload_sha256": "b6d95c72d96bc9ef2b05b774483a27c2b3f9e5c8a9b3f969a38d2d0b75a1a5ac",
+   "candidate_run_attempt": 1,
+   "module_gomod_h1": "h1:fhF7lkTnCERXsQn/1sFlCCq0xFtLHWBb+9MJhxM1CjA=",
+   "module_zip_h1": "h1:mAtl1VX+0VQMhP5vvIyNTWret0vmX+srRfT/73FXHbs="
+  },
+  "linux-amd64": {
+   "candidate_artifact_go_sha256": "2e33d1024c68e38d359debfd62934e383a1438f3769eedfcf798aa104cba9e0f",
+   "candidate_artifact_name": "unix-native-candidate-linux-amd64",
+   "candidate_go_mod_sha256": "5c610dfb2fb25d34c730725523c3aa35266b19b4e3ce9fe9edb79d9b865944f8",
+   "candidate_payload_sha256": "59a89abb82062cdef3789fef378bfb5bfab172b0a9e66eb375f5685204268bcf",
+   "candidate_run_attempt": 1,
+   "module_gomod_h1": "h1:AmB71lUYh/wUVbiWPP+aBLNPji6Ap3EUAf5RBlMV74o=",
+   "module_zip_h1": "h1:XL2XEdmDsT9CqOuY0k4ecDpODRh9gBldqLkeuFN2+IU="
+  },
+  "linux-arm64": {
+   "candidate_artifact_go_sha256": "543bd98f3d6040f8db0be7cb2b8ed23de915627f8adb6233fb71307b81baca92",
+   "candidate_artifact_name": "unix-native-candidate-linux-arm64",
+   "candidate_go_mod_sha256": "238e8397574a455e1108592a46e8586e34b4d514b3a93dce9843a7798571a006",
+   "candidate_payload_sha256": "5c06b95a9a11ef6b20a72028593738a75313036d06d75014018fa450066179c2",
+   "candidate_run_attempt": 1,
+   "module_gomod_h1": "h1:W0gkyHDHsSY/lwiTvUxwBy+rgd+AA3ZoDuEKG+jdNYU=",
+   "module_zip_h1": "h1:tInPaqkzPpzLHJLCWEliVKA4pB25kRJuhCCOxs6aLzg="
+  },
+  "windows-amd64": {
+   "candidate_artifact_go_sha256": "1257284294d87690b1b250e6019e8026533694f2cabc269d57e9bd2ece62c7df",
+   "candidate_artifact_name": "windows-native-candidate-amd64-46458255019-1",
+   "candidate_go_mod_sha256": "dddc22b41715294daccf1d1d6b54313c38eaf6c7171a5c72eea6a06d5c2fe207",
+   "candidate_payload_sha256": "517c3a204b19d5b2e439ba60a84278d705fdb2457694654dc2f6788a3f3902df",
+   "candidate_run_attempt": 1,
+   "module_gomod_h1": "h1:QNbYGEqU8BxX6DTuGZHVoZ2supg494MuPBDcy7VUYvQ=",
+   "module_zip_h1": "h1:jtB5yxVl5UsFedp5ys9mud3GkUx59hewW5rEYMl4sI0="
+  },
+  "windows-arm64": {
+   "candidate_artifact_go_sha256": "0d7af21d8323c7bfebe4422fc5a8ef291ecc8a777029969c51331e67000f9837",
+   "candidate_artifact_name": "windows-native-candidate-arm64-46458255019-1",
+   "candidate_go_mod_sha256": "29afc9da046a3c121fe95e67c432080c77f7d9fa9cd3d268f9ef5b33e5dc14d5",
+   "candidate_payload_sha256": "7016f6478f7c1e98d27bd3d73523e7dc9718287fcdcf86d6b93d44d358e34c8e",
+   "candidate_run_attempt": 1,
+   "module_gomod_h1": "h1:we+xCKYZoJJWYnq+Hos041PTOxuG2Hg6eP1wILiknrg=",
+   "module_zip_h1": "h1:sTxtGx36uM4hIcLtwYF7YORr3QeTnfm6EYptVk9uDGE="
+  }
+ },
+ "time": "2026-11-30T16:06:03Z",
+ "unix_run_attempt": 1,
+ "unix_run_id": 46458254988,
+ "version": "v0.3.1",
+ "windows_run_attempt": 1,
+ "windows_run_id": 46458255019
+}

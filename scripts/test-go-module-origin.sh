@@ -6,22 +6,24 @@ set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 origin=${ORIGIN_DIR:?ORIGIN_DIR must point at the generated origin tree}
+origin_version=v0.3.1
 manifest="$origin/manifest.json"
 GO=${GO:-go}
-python3 - "$manifest" <<'PY'
+python3 - "$manifest" "$origin_version" <<'PY'
 import json
 import pathlib
 import sys
 manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+version = sys.argv[2]
 assert manifest["module_prefix"] == "go.lance.org/liblance", manifest["module_prefix"]
-assert manifest["version"] == "v0.3.1-preview.5", manifest["version"]
+assert manifest["version"] == version, manifest["version"]
 objects = manifest["objects"]
 assert len(objects) == 25, len(objects)
 keys = {obj["key"] for obj in objects}
 for target in ("linux-amd64", "linux-arm64", "darwin-arm64", "windows-amd64", "windows-arm64"):
     assert f"liblance/{target}" in keys
     module = f"go.lance.org/liblance/{target}"
-    for suffix in ("list", "v0.3.1-preview.5.info", "v0.3.1-preview.5.mod", "v0.3.1-preview.5.zip"):
+    for suffix in ("list", f"{version}.info", f"{version}.mod", f"{version}.zip"):
         assert f"modules/{module}/@v/{suffix}" in keys, (target, suffix)
 print("manifest keys: ok")
 PY
@@ -62,14 +64,14 @@ done < "$work/modules.tsv"
 
 # Verify the recorded library hashes from the ZIP payloads.
 declare -A library_sha=(
-  [linux-amd64]='554f0a13c81257987a4e839163b1e3e676d911e11006df3d7ff8341c0302d42f'
-  [linux-arm64]='c95e54518d0053c9531ea0173703a750a7f123b4dc6099914baf789f444f8399'
-  [darwin-arm64]='7870bb0713370877d496f91ca333ae7f9810068fd22211611afcf788b275d972'
-  [windows-amd64]='5ed288cb89557e033c280483f9c66e939a6a0e572996b420e182de3482f799ff'
-  [windows-arm64]='2fc9dab294b138ca42e39b0aba1d92a008543cf6a72fa2e5ad2ec986ffb6615c'
+  [linux-amd64]='0eaac2591249d1ce0570246fb6fccbe7b6c17d4a6935f92c3223dc5954d33b32'
+  [linux-arm64]='bfeadcd515992bbcc5d84217b55bd4a20178cdac6738a8c2c3c4f96b95ec9f70'
+  [darwin-arm64]='8bef2d7bb906f74922ceab7ce5a63c50fddc63429607888eedfbd5a5f55133e3'
+  [windows-amd64]='ec7eb030570e3c1b9c26badeba65837e1a522eafdc80c412bef5bdada13bee6d'
+  [windows-arm64]='83fe5ab20d2bb15ea5195ccbdda8702d4dd7504a4c0e474afac2b6def91ca87a'
 )
 for target in linux-amd64 linux-arm64 darwin-arm64 windows-amd64 windows-arm64; do
-  zip="$origin/modules/go.lance.org/liblance/$target/@v/v0.3.1-preview.5.zip"
+  zip="$origin/modules/go.lance.org/liblance/$target/@v/$origin_version.zip"
   payload=$(unzip -Z1 "$zip" | grep '\.zst$' | head -1)
   [[ -n $payload ]] || { echo "$target: no payload in zip" >&2; exit 1; }
   unzip -p "$zip" "$payload" > "$work/$target.zst"
@@ -81,22 +83,23 @@ done
 
 # HTTP discovery and HTTP proxy protocol.
 server_pid=""
+linux_module=go.lance.org/liblance/linux-amd64
 python3 "$repo_root/scripts/go-module-origin/test-server.py" --root "$origin" --port 18888 > "$work/server.log" 2>&1 &
 server_pid=$!
 sleep 1
 curl -fsS "http://127.0.0.1:18888/liblance/linux-amd64?go-get=1" > "$work/discovery.html"
 grep -F 'content="go.lance.org/liblance/linux-amd64 mod https://go.lance.org/modules"' "$work/discovery.html" >/dev/null
 curl -fsSI "http://127.0.0.1:18888/liblance/linux-amd64?go-get=1" | grep -qi '^Content-type: text/html'
-curl -fsS "http://127.0.0.1:18888/modules/go.lance.org/liblance/linux-amd64/@v/list" | grep -Fx 'v0.3.1-preview.5' >/dev/null
+curl -fsS "http://127.0.0.1:18888/modules/$linux_module/@v/list" | grep -Fx "$origin_version" >/dev/null
 http_cache="$work/http-modcache"
 GOPROXY="http://127.0.0.1:18888/modules" GOSUMDB=off GOMODCACHE="$http_cache" GOCACHE="$work/http-gocache" \
-  GOFLAGS=-mod=mod "$GO" mod download -json "go.lance.org/liblance/linux-amd64@v0.3.1-preview.5" > "$work/http.json"
+  GOFLAGS=-mod=mod "$GO" mod download -json "$linux_module@$origin_version" > "$work/http.json"
 python3 - "$work/http.json" <<'PY'
 import json
 import sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 assert not data.get("Error"), data
-assert data["Sum"] == "h1:UWC30MuUFW2u2HWFls9g5dveB8Y6Mj1aa1buALvER3Y=", data["Sum"]
+assert data["Sum"] == "h1:XL2XEdmDsT9CqOuY0k4ecDpODRh9gBldqLkeuFN2+IU=", data["Sum"]
 print("http proxy and discovery: ok")
 PY
 kill "$server_pid" 2>/dev/null || true
