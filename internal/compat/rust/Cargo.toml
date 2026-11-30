@@ -2,12 +2,12 @@
 name = "lance-compat-rust"
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.94.0"
+rust-version = "1.95.0"
 publish = false
 
 [dependencies]
-arrow-array = "=58.3.0"
-arrow-schema = "=58.3.0"
-lance = { git = "https://github.com/lancedb/lance", rev = "40f15ed1b71b66950961b175829fdf17a763f108" }
-lance-file = { git = "https://github.com/lancedb/lance", rev = "40f15ed1b71b66950961b175829fdf17a763f108" }
+arrow-array = "=59.3.3"
+arrow-schema = "=59.3.3"
+lance = "=15.0.0"
+lance-file = "=15.0.0"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }

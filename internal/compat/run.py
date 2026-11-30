@@ -34,7 +34,7 @@ DEFAULT_COMMANDS = {
     "go": "go run ./internal/compat/go",
     "python": "python3 internal/compat/python/compat.py",
     "java": "java --add-opens=java.base/java.nio=ALL-UNNAMED -jar internal/compat/java/target/lance-compat-java.jar",
-    "rust": "cargo run --quiet --manifest-path internal/compat/rust/Cargo.toml --",
+    "rust": "cargo run --locked --quiet --manifest-path internal/compat/rust/Cargo.toml --",
 }
 STORAGE_VERSION = "2.1"
 

@@ -78,13 +78,17 @@ func (d *Dataset) VersionRefs(ctx context.Context) ([]uint64, error) {
 // an independent dataset at that new commit. It never rewinds the receiver.
 //
 // A successful restore always creates a new commit, including when version is
-// already the latest version. If either the current version or the requested
-// version has a MemWAL, Restore returns an error matching
-// errors.Is(err, ErrNotSupported).
+// already the latest version.
+//
+// Avoid calling Restore if either the current version or the target version
+// has a MemWAL. Restore cannot roll back MemWAL shard state. See Lance's
+// [refuse_mem_wal_restore] for the rationale.
 //
 // The committed version is reported as success even if ctx is canceled while
 // the synchronous native restore is running, because the new commit cannot be
 // rolled back safely. version must be greater than zero.
+//
+// [refuse_mem_wal_restore]: https://github.com/lance-format/lance/blob/0ea718506941b3e4c8dd0aee279a8ea1b7c7b076/rust/lance-table/src/transaction/manifest_build.rs#L255-L290
 func (d *Dataset) Restore(ctx context.Context, version uint64) (*Dataset, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
